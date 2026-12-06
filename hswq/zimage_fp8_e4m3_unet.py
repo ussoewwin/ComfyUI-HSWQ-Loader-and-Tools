@@ -961,6 +961,9 @@ class HSWQFP8E4M3UNetLoader:
                                   # Flux1 hybrid pack: asym_w4a8_int8 layers +
                                   # int8_tensorwise protect layers.
                                   "Flux1 ConvRot W4A8",
+                                  # Qwen Image hybrid pack: asym_w4a8_int8 layers +
+                                  # int8_tensorwise protect layers (separate package).
+                                  "QwenImage ConvRot W4A8",
                               ],),
                              }}
     RETURN_TYPES = ("MODEL",)

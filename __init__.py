@@ -760,6 +760,18 @@ try:
 except Exception as e:
     logger.exception("[HSWQ W4A8] install_flux1_w4a8_unet_dispatch: %s", e)
 
+# Qwen Image hybrid ConvRot W4A8 packs: separate package (own dtype label, own
+# module tags). Kept outermost over INT8/NVFP4/Flux1 so the Qwen W4A8 pack is
+# claimed by its own dispatch before the INT8 default-detection sees it.
+try:
+    import importlib as _importlib_qwen_w4a8
+    _qwen_w4a8_mod = _importlib_qwen_w4a8.import_module(
+        ".nodes.qwen image convrot w4a8", __name__
+    )
+    _qwen_w4a8_mod.install_qwen_w4a8_unet_dispatch(NODE_CLASS_MAPPINGS)
+except Exception as e:
+    logger.exception("[HSWQ W4A8/Qwen] install_qwen_w4a8_unet_dispatch: %s", e)
+
 # DisTorch2 variant of the HSWQ UNet Loader: the whole UNet can be held on CPU
 # (virtual VRAM, donor_device=cpu) when a run heavily exceeds VRAM.
 # Backend ported from ComfyUI-MultiGPU (pollockjj, GPL-3.0) - see distorch/distorch_2.py.
