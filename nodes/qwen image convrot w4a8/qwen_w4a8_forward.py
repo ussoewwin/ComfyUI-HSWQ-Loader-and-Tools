@@ -35,9 +35,17 @@ _COUNTERS = {"terms_set": 0, "modules_cleared": 0}
 
 
 def reset_w4a8_forward_stats() -> None:
+    """Zero every counter for a new load.
+
+    ``terms_set`` / ``modules_cleared`` live in this module, so they are reset
+    here too: leaving them accumulated made the evidence line report 600, then
+    1200, then 2400 terms for 600 layers on consecutive runs.
+    """
     global _RESIDUAL_HITS
     _RESIDUAL_HITS = 0
     _RESIDUAL_LAYERS.clear()
+    _COUNTERS["terms_set"] = 0
+    _COUNTERS["modules_cleared"] = 0
 
 
 def w4a8_forward_stats() -> dict:
