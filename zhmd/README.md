@@ -17,18 +17,18 @@
 
 **HSWQ**（量化方法、脚本与上游文档）是 **ussoewwin 的原创作品**，另以 **GNU Affero General Public License v3（AGPL-3.0）** 发布于 [ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)。本 ComfyUI 加载器包为相关但**独立**的仓库（许可见下文）。
 
-HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作聚焦于 **SDXL** 的 **ConvRot INT8**（reverse hybrid），以及 **Z Image / ZIT** UNet 的 **ConvRot NVFP4**、**Krea2** UNet 的 **ConvRot INT8**，和 **Flux1** 与 **Qwen Image** UNet 的 **hybrid ConvRot W4A8** 产品线。SDXL ConvRot INT8（reverse hybrid）以 FP16 检查点为唯一输入；按层的 **trajectory-impact** 排名把 **K 个影响最低的层**打包为 **FULL ConvRot INT8**，其余所有层保持 FP16 —— 不是按 keep ratio 百分比保留的方案。
+HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作聚焦于 **SDXL** 的 **ConvRot INT8**（reverse hybrid），以及 **Z Image / ZIT** UNet 的 **Hybrid ConvRot NVFP4**、**Krea2** UNet 的 **ConvRot INT8**，和 **Flux1** 与 **Qwen Image** UNet 的 **hybrid ConvRot W4A8** 产品线。SDXL ConvRot INT8（reverse hybrid）以 FP16 检查点为唯一输入；按层的 **trajectory-impact** 排名把 **K 个影响最低的层**打包为 **FULL ConvRot INT8**，其余所有层保持 FP16 —— 不是按 keep ratio 百分比保留的方案。
 
 | 路径 | 在本仓库中的定位 |
 | :--- | :--- |
 | **HSWQ ConvRot INT8 (SDXL, reverse hybrid)** | ComfyUI `int8_tensorwise` 包（K 个影响最低的层 → FULL ConvRot INT8，其余所有层保持 FP16；不内嵌 VAE —— 请用单独的 SDXL VAE 解码）；通过 **HSWQ Checkpoint Loader** 加载（`weight_dtype`：`SDXL ConvRot INT8`，或 `default` 触发 INT8 自动检测）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
-| **HSWQ ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet 包（常见为 Linear NVFP4 + INT8 protect；以 reverse method 构建 —— 影响最低的层先转换）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Z Image ConvRot NVFP4`，或 `default` 触发 NVFP4 自动检测）。走与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock GEMM + online act rotate）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
+| **HSWQ Hybrid ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet 包（常见为 Linear NVFP4 + INT8 protect；以 reverse method 构建 —— 影响最低的层先转换）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Z Image ConvRot NVFP4`，或 `default` 触发 NVFP4 自动检测）。走与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock GEMM + online act rotate）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot INT8 (Krea2)** | ComfyUI `int8_tensorwise` UNet 包（Krea2 包带 `txtfusion.projector`）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`int8_tensorwise`，或 `default` 触发 INT8 自动检测）。HSWQ 流程：结构黑名单保护（`first.` / `last.` / `mod.` / `norm` / `projector` / `txtfusion`）+ 4 轴复合排名；省略 bias 校正（`1off`）。Krea2 走 stock-equivalent 的 ConvRot INT8 加载（不做 Z Image parity）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot W4A8 (Flux1, hybrid)** | 由 `asym_w4a8_int8` 层加 `int8_tensorwise` 保护层构成的 ComfyUI 混合包；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Flux1 ConvRot W4A8`，或 `default` 触发 W4A8 自动检测）。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot W4A8 (Qwen Image, hybrid)** | 与 Flux1 相同的混合打包布局与残差机制；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`QwenImage ConvRot W4A8`，或 `default` 触发 W4A8 自动检测）。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重不在打包范围内，因此加载器只对 `img_in.weight` 做校验。已在 DisTorch2 加载器下实测（legacy `ModelPatcher`、部分加载）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **Krea2 ConvRot NVFP4** | HSWQ 专属的 Krea2 ConvRot NVFP4 开发 / 支持**已结束**。`Krea2 ConvRot NVFP4` 加载选项与 Krea2 NVFP4 加载/前向运行时代码已从本包移除；Krea2 继续支持上方的 **ConvRot INT8**（见上一行） |
 | **FP8 (E4M3)** | HSWQ **FP8 开发已结束**（技术文档仍保留在上游）。只要 ComfyUI 支持，这里的加载器仍可接受现有的 FP8 权重 |
-| **Z Image 8-bit** | HSWQ 专属的 Z Image INT8 开发 / 发布**已结束**。Z Image 推荐使用**原生 ConvRot INT8**（通常 SSIM > 0.99）。HSWQ INT8 仅继续用于 **SDXL** 和 **Krea2**。**Z Image ConvRot NVFP4** 由上方的 UNet 加载器支持 |
+| **Z Image 8-bit** | HSWQ 专属的 Z Image INT8 开发 / 发布**已结束**。Z Image 推荐使用**原生 ConvRot INT8**（通常 SSIM > 0.99）。HSWQ INT8 仅继续用于 **SDXL** 和 **Krea2**。**Z Image Hybrid ConvRot NVFP4** 由上方的 UNet 加载器支持 |
 
 上游 HSWQ 验证（参考）：质量以**确定性 latent-trajectory 比较**为 gate（逐步 cosine + bifurcation；旧解码 SSIM 分数是被 VAE 解码掩盖的假象，已不再使用）—— **SDXL ConvRot INT8 (reverse hybrid)：cosine mean ≥ 0.95（25 seeds）**、**Krea2 ConvRot INT8：cosine mean ≥ 0.95（25 seeds）**、**Z Image Hybrid ConvRot NVFP4：cosine mean ≥ 0.95（25 seeds）**、**Flux1 Hybrid ConvRot W4A8：W4A8 转换前 INT8 base 必须达到 cosine mean ≥ 0.96（25 seeds），混合包在同一固定 25-seed 轨迹上验证**、**Qwen Image Hybrid ConvRot W4A8：cosine mean ≥ 0.95（25 seeds），且不低于同一 checkpoint 的 INT8 base** —— 包体积比 FP16 减小约 **30%**（SDXL checkpoint）到约 **60–65%**（Z Image / Qwen Image UNet），同时保持与标准 ComfyUI 加载器兼容。
 
@@ -36,7 +36,7 @@ HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作
 
 **已发布的 HSWQ SDXL 模型（ConvRot INT8）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8)
 
-**已发布的 HSWQ Z Image / ZIT 模型（ConvRot NVFP4）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4)
+**已发布的 HSWQ Z Image / ZIT 模型（Hybrid ConvRot NVFP4）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4)
 
 **已发布的 HSWQ Krea2 模型（ConvRot INT8）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8)
 
@@ -49,7 +49,7 @@ HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作
 ## 通用工作流要求：VRAM 清理（适用于所有 HSWQ 模型与节点）
 
 > [!IMPORTANT]
-> **所有 HSWQ 工作流的强制要求（ConvRot INT8 / ConvRot NVFP4）：**
+> **所有 HSWQ 工作流的强制要求（ConvRot INT8 / Hybrid ConvRot NVFP4）：**
 > 在使用任何 HSWQ 模型或节点（SDXL 检查点、UNet 加载器、ControlNet、Model Patch 等）的工作流中，**务必在工作流末尾放置来自 [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) 的 General Purge VRAM V2，并开启其 `HSWQ` 开关**。
 >
 > 若工作流中使用了 **Model Patch Loader**（例如用于 ControlNet / 特征投影器的 HSWQ Model Patch Loader），还**必须同时将 General Purge VRAM V2 的 `clear_model_patches`（清理模型补丁）开关保持开启（ON）**。
@@ -128,19 +128,19 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 
 <img src="../png/hswqunet.png?v=4" alt="HSWQ UNet Loader" width="400">
 
-标准 ComfyUI UNet 加载器的封装，用于 `diffusion_models` 下的扩散 UNet（**Z Image / ZIT**、**Flux1 混合包**、**Qwen Image 混合包** 及其他 UNet 包）。以 FP8、INT8、**ConvRot NVFP4**、**Flux1 ConvRot W4A8** 与 **QwenImage ConvRot W4A8** 权重类型加载 **MODEL**。
+标准 ComfyUI UNet 加载器的封装，用于 `diffusion_models` 下的扩散 UNet（**Z Image / ZIT**、**Flux1 混合包**、**Qwen Image 混合包** 及其他 UNet 包）。以 FP8、INT8、**Z Image / ZIT Hybrid ConvRot NVFP4**、**Flux1 ConvRot W4A8** 与 **QwenImage ConvRot W4A8** 权重类型加载 **MODEL**。
 
-**Z Image / ZIT ConvRot NVFP4** **仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型**。其他第三方 ConvRot NVFP4 UNet 包不在支持范围内。
+**Z Image / ZIT Hybrid ConvRot NVFP4** **仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型**。其他第三方 Hybrid ConvRot NVFP4 UNet 包不在支持范围内。
 
 - **通用 FP8 / INT8**：与库存 UNet 加载器思路相同（HSWQ FP8 E4M3、Scaled FP8，以及在被选择或自动检测到时使用原生 comfy_quant / `int8_tensorwise`）。这些模式不限于 HSWQ 专属权重。
-- **ConvRot NVFP4（Z Image / ZIT）**：将 `weight_dtype` 设为 **`Z Image ConvRot NVFP4`**，或在 UNet safetensors 带有 comfy_quant / HSWQ `nvfp4` 标记时保持 **`default`**。走本扩展 `nodes/nvfp4/` 下的 UNet NVFP4 栈，并使用与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock MixedPrecision GEMM + online act rotate；保留 ConvRot Linear LoRA bake）。**不要**在此期望 Tensor Core 产品路径——Z Image ConvRot NVFP4 在本 UNet 加载器上走 **Comfy parity** 路径。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
+- **Hybrid ConvRot NVFP4（Z Image / ZIT）**：将 `weight_dtype` 设为 **`Z Image ConvRot NVFP4`**，或在 UNet safetensors 带有 comfy_quant / HSWQ `nvfp4` 标记时保持 **`default`**。走本扩展 `nodes/nvfp4/` 下的 UNet NVFP4 栈，并使用与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock MixedPrecision GEMM + online act rotate；保留 ConvRot Linear LoRA bake）。**不要**在此期望 Tensor Core 产品路径——Z Image Hybrid ConvRot NVFP4 在本 UNet 加载器上走 **Comfy parity** 路径。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
 - **Flux1 ConvRot W4A8**：将 `weight_dtype` 设为 **`Flux1 ConvRot W4A8`**，或对 Flux1 混合包（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层，例如 `F1D_*_hswq_*_convrot_w4a8`）保持 **`default`**。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。残差执行以 `EVIDENCE` 行输出（`terms_set`、`residual_layers`、`residual_hits`）。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
 - **QwenImage ConvRot W4A8**：将 `weight_dtype` 设为 **`QwenImage ConvRot W4A8`**，或保持 **`default`** —— Qwen Image 包由其 `asym_w4a8_int8` 标记识别。打包布局与残差机制与 Flux1 相同：单个文件内并排两种量化层级（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层），打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重（`img_in` / `txt_in` / 时间嵌入层）不在打包范围内，因此加载器只对 `img_in.weight` 做形状校验（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）；若某个包把该键也打包了，则明确报错停止。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离：独立权重类型名、独立模块标签、无共享状态。
-- **INT8 / NVFP4 / W4A8 自动检测**：看起来像 INT8 的包走 INT8 路径；看起来像 NVFP4 的包走 ConvRot NVFP4；W4A8 包走 Flux1 ConvRot W4A8 路径 —— 均在 `weight_dtype` 为 `default` 时生效（分发顺序：INT8 → NVFP4 → W4A8，避免混合包被 INT8-only 检测抢走）。
+- **INT8 / NVFP4 / W4A8 自动检测**：看起来像 INT8 的包走 INT8 路径；看起来像 NVFP4 的包走 Hybrid ConvRot NVFP4；W4A8 包走 Flux1 ConvRot W4A8 路径 —— 均在 `weight_dtype` 为 `default` 时生效（分发顺序：INT8 → NVFP4 → W4A8，避免混合包被 INT8-only 检测抢走）。
 
 本加载器**不**内置 Triton accelerate 开关。INT8 Linear 的速度由 **ComfyUI + `comfy_kitchen`**（`int8_linear`：cuda → triton → eager）负责。本扩展保留 INT8 **加载兼容** 补丁（Conv2d / LoRA / ControlLora / handoff）以及 `nodes/nvfp4/` 下的 **NVFP4** UNet 补丁。
 
-- **Z Image / ZIT ConvRot NVFP4 兼容性**：**仅限**由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的 UNet 包
+- **Z Image / ZIT Hybrid ConvRot NVFP4 兼容性**：**仅限**由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的 UNet 包
 
 - **VRAM 清理（通用 HSWQ 必备要求）**：与上方通用工作流要求相同 —— 针对所有 HSWQ INT8 与 NVFP4 运行，请在工作流末尾放置来自 [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) 的 **General Purge VRAM V2** 并开启 **`HSWQ`**。
 
@@ -150,7 +150,7 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 
 上述 loader 的 DisTorch2 版本：可将**整个 UNet** 放到显存之外（virtual VRAM + donor device，例如 `cpu`），使超出显存的模型包也能运行。后端移植自 [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU)（GPL-3.0），见 `distorch/distorch_2.py`。
 
-**为何需要本节点**：[ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) 已经提供 DisTorch2 加载器，但它**不支持 HSWQ 的 ConvRot NVFP4**。本节点存在的目的，是让**大尺寸 HSWQ 包**（例如 Z Image Hybrid ConvRot NVFP4、Krea2 ConvRot INT8）能够配合 DisTorch 使用。
+**为何需要本节点**：[ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) 已经提供 DisTorch2 加载器，但它**不支持 HSWQ 的 Hybrid ConvRot NVFP4**。本节点存在的目的，是让**大尺寸 HSWQ 包**（例如 Z Image Hybrid ConvRot NVFP4、Krea2 ConvRot INT8）能够配合 DisTorch 使用。
 
 **已在 DisTorch2 下验证：Krea2 ConvRot INT8 与 QwenImage ConvRot W4A8。** 其他 `weight_dtype` 尚未在 DisTorch2 下验证。
 
@@ -431,7 +431,7 @@ GPL-3.0 基底与面向 HSWQ 兼容性的改良见上方来源说明（`nodes/hs
 
 <img src="../png/torchcompile.png?v=2" alt="HSWQ Torch Compile" width="400">
 
-ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面向 HSWQ 扩散路径（SDXL ConvRot INT8、Z Image / ZIT ConvRot NVFP4，以及相关的 USDU / Distorch 工作流）。
+ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面向 HSWQ 扩散路径（SDXL ConvRot INT8、Z Image / ZIT Hybrid ConvRot NVFP4，以及相关的 USDU / Distorch 工作流）。
 
 **来源说明：** 本节点以 **[ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)** 的 `TorchCompileModelAdvanced`（kijai）为基底开发，并加入了面向 HSWQ / USDU / Distorch / Windows inductor 加固的**独有改良与功能**。运行时调用 ComfyUI 核心 `comfy_api.torch_helpers.set_torch_compile_wrapper`，**不 import KJNodes 包**；这**不**免除对 KJNodes 原作的版权与 GPL 义务。
 
