@@ -13,7 +13,7 @@
 
 ## 概述
 
-本自定义节点包用于加载和运行 **[Hybrid-Sensitivity-Weighted-Quantization (HSWQ)](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)** 量化包以及相关的 ComfyUI 兼容 SDXL / Z Image 量化权重。
+本自定义节点包用于加载和运行 **[Hybrid-Sensitivity-Weighted-Quantization (HSWQ)](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)** 量化包以及相关的 ComfyUI 兼容 SDXL / SD1.5 / Z Image / Krea2 / Flux1 / Qwen Image 量化权重。
 
 **HSWQ**（量化方法、脚本与上游文档）是 **ussoewwin 的原创作品**，另以 **GNU Affero General Public License v3（AGPL-3.0）** 发布于 [ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)。本 ComfyUI 加载器包为相关但**独立**的仓库（许可见下文）。
 
@@ -21,22 +21,26 @@ HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作
 
 | 路径 | 在本仓库中的定位 |
 | :--- | :--- |
-| **HSWQ ConvRot INT8 (SDXL, reverse hybrid)** | ComfyUI `int8_tensorwise` 包（K 个影响最低的层 → FULL ConvRot INT8，其余所有层保持 FP16；不内嵌 VAE —— 请用单独的 SDXL VAE 解码）；通过 **HSWQ Checkpoint Loader** 加载（`weight_dtype`：`int8_tensorwise` / INT8 自动检测）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
-| **HSWQ ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet 包（常见为 Linear NVFP4 + INT8 protect；以 reverse method 构建 —— 影响最低的层先转换）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Z Image ConvRot NVFP4`，或 `default` 触发 NVFP4 自动检测）。走与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock GEMM + online act rotate）。以确定性 20-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/20 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
+| **HSWQ ConvRot INT8 (SDXL, reverse hybrid)** | ComfyUI `int8_tensorwise` 包（K 个影响最低的层 → FULL ConvRot INT8，其余所有层保持 FP16；不内嵌 VAE —— 请用单独的 SDXL VAE 解码）；通过 **HSWQ Checkpoint Loader** 加载（`weight_dtype`：`SDXL ConvRot INT8`，或 `default` 触发 INT8 自动检测）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
+| **HSWQ ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet 包（常见为 Linear NVFP4 + INT8 protect；以 reverse method 构建 —— 影响最低的层先转换）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Z Image ConvRot NVFP4`，或 `default` 触发 NVFP4 自动检测）。走与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock GEMM + online act rotate）。以确定性 25-seed latent-trajectory gate 验证（cosine mean ≥ 0.95，0/25 bifurcated）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot INT8 (Krea2)** | ComfyUI `int8_tensorwise` UNet 包（Krea2 包带 `txtfusion.projector`）；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`int8_tensorwise`，或 `default` 触发 INT8 自动检测）。HSWQ 流程：结构黑名单保护（`first.` / `last.` / `mod.` / `norm` / `projector` / `txtfusion`）+ 4 轴复合排名；省略 bias 校正（`1off`）。Krea2 走 stock-equivalent 的 ConvRot INT8 加载（不做 Z Image parity）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot W4A8 (Flux1, hybrid)** | 由 `asym_w4a8_int8` 层加 `int8_tensorwise` 保护层构成的 ComfyUI 混合包；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`Flux1 ConvRot W4A8`，或 `default` 触发 W4A8 自动检测）。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **HSWQ ConvRot W4A8 (Qwen Image, hybrid)** | 与 Flux1 相同的混合打包布局与残差机制；通过 **HSWQ UNet Loader** 加载（`weight_dtype`：`QwenImage ConvRot W4A8`，或 `default` 触发 W4A8 自动检测）。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重不在打包范围内，因此加载器只对 `img_in.weight` 做校验。已在 DisTorch2 加载器下实测（legacy `ModelPatcher`、部分加载）。**仅支持由 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** |
 | **Krea2 ConvRot NVFP4** | HSWQ 专属的 Krea2 ConvRot NVFP4 开发 / 支持**已结束**。`Krea2 ConvRot NVFP4` 加载选项与 Krea2 NVFP4 加载/前向运行时代码已从本包移除；Krea2 继续支持上方的 **ConvRot INT8**（见上一行） |
 | **FP8 (E4M3)** | HSWQ **FP8 开发已结束**（技术文档仍保留在上游）。只要 ComfyUI 支持，这里的加载器仍可接受现有的 FP8 权重 |
-| **Z Image 8-bit** | HSWQ 专属的 Z Image INT8 开发 / 发布**已结束**。Z Image 推荐使用**原生 ConvRot INT8**（通常 SSIM > 0.99）。HSWQ INT8 仅继续用于 **SDXL**。**Z Image ConvRot NVFP4** 由上方的 UNet 加载器支持 |
+| **Z Image 8-bit** | HSWQ 专属的 Z Image INT8 开发 / 发布**已结束**。Z Image 推荐使用**原生 ConvRot INT8**（通常 SSIM > 0.99）。HSWQ INT8 仅继续用于 **SDXL** 和 **Krea2**。**Z Image ConvRot NVFP4** 由上方的 UNet 加载器支持 |
 
-上游 HSWQ 验证（参考）：质量以**确定性 latent-trajectory 比较**为 gate（逐步 cosine + bifurcation；旧解码 SSIM 分数是被 VAE 解码掩盖的假象，已不再使用）—— **SDXL ConvRot INT8 (reverse hybrid)：cosine mean ≥ 0.95（25 seeds）**、**Krea2 ConvRot INT8：cosine mean ≥ 0.98（25 seeds）**、**Z Image Hybrid ConvRot NVFP4：cosine mean 0.96–0.97（20 seeds）** —— 文件体积比 FP16 减小约 **29–40%**，同时保持与标准 ComfyUI 加载器兼容。
+上游 HSWQ 验证（参考）：质量以**确定性 latent-trajectory 比较**为 gate（逐步 cosine + bifurcation；旧解码 SSIM 分数是被 VAE 解码掩盖的假象，已不再使用）—— **SDXL ConvRot INT8 (reverse hybrid)：cosine mean ≥ 0.95（25 seeds）**、**Krea2 ConvRot INT8：cosine mean ≥ 0.95（25 seeds）**、**Z Image Hybrid ConvRot NVFP4：cosine mean ≥ 0.95（25 seeds）**、**Flux1 Hybrid ConvRot W4A8：W4A8 转换前 INT8 base 必须达到 cosine mean ≥ 0.96（25 seeds），混合包在同一固定 25-seed 轨迹上验证**、**Qwen Image Hybrid ConvRot W4A8：cosine mean ≥ 0.95（25 seeds），且不低于同一 checkpoint 的 INT8 base** —— 包体积比 FP16 减小约 **30%**（SDXL checkpoint）到约 **60–65%**（Z Image / Qwen Image UNet），同时保持与标准 ComfyUI 加载器兼容。
 
 **量化脚本、使用说明与基准测试：** [ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
 
 **已发布的 HSWQ SDXL 模型（ConvRot INT8）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8)
 
 **已发布的 HSWQ Z Image / ZIT 模型（ConvRot NVFP4）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4)
+
+**已发布的 HSWQ Krea2 模型（ConvRot INT8）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8)
+
+**已发布的 HSWQ Qwen Image 模型（Hybrid ConvRot W4A8）：** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Qwen-Image-Hybrid-ConvRot-W4A8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Qwen-Image-Hybrid-ConvRot-W4A8)
 
 <p align="center">
 <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/main/logo.png" width="400">
