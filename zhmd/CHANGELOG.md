@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.7.9
+
+- 新增：**HSWQ UNet Loader 上的 QwenImage ConvRot W4A8** —— 新的 `QwenImage ConvRot W4A8` weight_dtype（也可经 `default` 自动检测到达，分发顺序 INT8 → NVFP4 → W4A8），面向由 `asym_w4a8_int8` 层加 `int8_tensorwise` 保护层构成的 Qwen Image 混合包。打包布局与残差机制与 Flux1 相同：打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重不在打包范围内，因此加载器只对 `img_in.weight` 做形状校验（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）；若某个包把该键也打包了，则明确报错停止。Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离（独立权重类型名、独立模块标签、无共享状态），残差计数器在每次加载时清零，`EVIDENCE` 行始终报告当前运行的覆盖（`terms_set` / `residual_layers` / `residual_hits`）。已在真实 HSWQ 包上用 DisTorch2 加载器实测：legacy `ModelPatcher` 放置、部分加载、bake 与残差统计与普通加载器路径一致。
+- 查看 [发布说明 v3.7.9](v3.7.9.md)。
+
 ## Version 3.7.8
 
 - 改进：**包名称现在同时标出三种 ConvRot 层级** —— Registry 显示名称与包描述（`pyproject.toml`）、以及 README 标题（英文 + 中文），现在为 `ComfyUI-HSWQ-ConvRot-INT8/ConvRot-W4A8/ConvRot-NVFP4-Loader-and-Tools` / 加入 Flux1 Hybrid ConvRot W4A8 加载器。仅名称变更：节点类、`weight_dtype` 选项、文件名与加载行为均不变，未触碰任何代码。

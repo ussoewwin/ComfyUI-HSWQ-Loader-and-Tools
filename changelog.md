@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.7.9
+
+- **Added**: **QwenImage ConvRot W4A8 on the HSWQ UNet Loader** - a new `QwenImage ConvRot W4A8` weight dtype (also reachable through `default` auto-detect, dispatch order INT8 → NVFP4 → W4A8) for Qwen Image hybrid packs built as `asym_w4a8_int8` layers plus `int8_tensorwise` protect layers. The pack layout and residual mechanism are the same as Flux1: the packed 4-bit weights are never rewritten, the INT8 protect layers get a requantizing LoRA bake, and every W4A8 layer adds the LoRA delta as a factorised residual after the stock grouped-int8 GEMM. Qwen Image packs carry no Conv2d and keep the shape-critical embedder weights out of the pack, so the loader validates only `img_in.weight` (the key ComfyUI's Qwen Image detector reads to size `in_channels`) and stops with a clear error if a pack ever ships it packed. The Qwen package (`nodes/qwen image convrot w4a8/`) is separate from the Flux1 package (own dtype label, own module tags, no shared state), and the residual counters reset per load so the `EVIDENCE` line always reports the current run's coverage (`terms_set` / `residual_layers` / `residual_hits`). Verified with the DisTorch2 loader on a real HSWQ pack: legacy `ModelPatcher` placement, partial load, and the bake plus residual figures matching the plain loader path.
+- See [Release Notes v3.7.9](https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/releases/tag/v3.7.9) for details.
+
 ## Version 3.7.8
 
 - **Changed**: **the pack name now names all three ConvRot tiers** - the Registry display name and the package description (`pyproject.toml`), plus the README titles (EN + 中文), now read `ComfyUI-HSWQ-ConvRot-INT8/ConvRot-W4A8/ConvRot-NVFP4-Loader-and-Tools` / mention the Flux1 Hybrid ConvRot W4A8 loader. Naming only: node classes, `weight_dtype` options, file names, and loading behaviour are unchanged, and no code was touched.
