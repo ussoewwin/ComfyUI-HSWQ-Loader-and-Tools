@@ -122,13 +122,14 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 
 <img src="../png/hswqunet.png?v=4" alt="HSWQ UNet Loader" width="400">
 
-标准 ComfyUI UNet 加载器的封装，用于 `diffusion_models` 下的扩散 UNet（**Z Image / ZIT**、**Flux1 混合包** 及其他 UNet 包）。以 FP8、INT8、**ConvRot NVFP4** 与 **Flux1 ConvRot W4A8** 权重类型加载 **MODEL**。
+标准 ComfyUI UNet 加载器的封装，用于 `diffusion_models` 下的扩散 UNet（**Z Image / ZIT**、**Flux1 混合包**、**Qwen Image 混合包** 及其他 UNet 包）。以 FP8、INT8、**ConvRot NVFP4**、**Flux1 ConvRot W4A8** 与 **QwenImage ConvRot W4A8** 权重类型加载 **MODEL**。
 
 **Z Image / ZIT ConvRot NVFP4** **仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型**。其他第三方 ConvRot NVFP4 UNet 包不在支持范围内。
 
 - **通用 FP8 / INT8**：与库存 UNet 加载器思路相同（HSWQ FP8 E4M3、Scaled FP8，以及在被选择或自动检测到时使用原生 comfy_quant / `int8_tensorwise`）。这些模式不限于 HSWQ 专属权重。
 - **ConvRot NVFP4（Z Image / ZIT）**：将 `weight_dtype` 设为 **`Z Image ConvRot NVFP4`**，或在 UNet safetensors 带有 comfy_quant / HSWQ `nvfp4` 标记时保持 **`default`**。走本扩展 `nodes/nvfp4/` 下的 UNet NVFP4 栈，并使用与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock MixedPrecision GEMM + online act rotate；保留 ConvRot Linear LoRA bake）。**不要**在此期望 Tensor Core 产品路径——Z Image ConvRot NVFP4 在本 UNet 加载器上走 **Comfy parity** 路径。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
 - **Flux1 ConvRot W4A8**：将 `weight_dtype` 设为 **`Flux1 ConvRot W4A8`**，或对 Flux1 混合包（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层，例如 `F1D_*_hswq_*_convrot_w4a8`）保持 **`default`**。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。残差执行以 `EVIDENCE` 行输出（`terms_set`、`residual_layers`、`residual_hits`）。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
+- **QwenImage ConvRot W4A8**：将 `weight_dtype` 设为 **`QwenImage ConvRot W4A8`**，或对 Qwen Image 混合包（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层，例如 `qwen-image-editablitrated-v1.6_hswq_1off_r600_hybrid_convrot_w4a8`）保持 **`default`**。残差机制与 Flux1 相同：打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。Qwen Image 包没有 Conv2d，且 `img_in` / `txt_in` / 时间嵌入层不进入打包范围，因此加载器只对 `img_in.weight` 做形状保护（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** 在 `qwen-image-editablitrated-v1.6_hswq_1off_r600_hybrid_convrot_w4a8.safetensors`（13.21 GB）上实测：4,826 个键，**comfy_quant 标记 846 个 = `asym_w4a8_int8` 600 + `int8_tensorwise` 246**，846 个全部以 `QuantizedTensor` 加载；4 个 LoRA 的 bake 输出 `baked 600 W4A8 layers as residuals (skipped non-W4A8 keys=240)`、`terms_set=600`，8 步运行输出 `residual_layers=600` / `residual_hits=3600`（600 × 6 个有效步，EasyCache 跳过 8 步中的 2 步）。Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离：独立权重类型名、独立模块标签、无共享状态。
 - **INT8 / NVFP4 / W4A8 自动检测**：看起来像 INT8 的包走 INT8 路径；看起来像 NVFP4 的包走 ConvRot NVFP4；W4A8 包走 Flux1 ConvRot W4A8 路径 —— 均在 `weight_dtype` 为 `default` 时生效（分发顺序：INT8 → NVFP4 → W4A8，避免混合包被 INT8-only 检测抢走）。
 
 本加载器**不**内置 Triton accelerate 开关。INT8 Linear 的速度由 **ComfyUI + `comfy_kitchen`**（`int8_linear`：cuda → triton → eager）负责。本扩展保留 INT8 **加载兼容** 补丁（Conv2d / LoRA / ControlLora / handoff）以及 `nodes/nvfp4/` 下的 **NVFP4** UNet 补丁。
@@ -145,7 +146,9 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 
 **为何需要本节点**：[ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) 已经提供 DisTorch2 加载器，但它**不支持 HSWQ 的 ConvRot NVFP4**。本节点存在的目的，是让**大尺寸 HSWQ 包**（例如 Z Image Hybrid ConvRot NVFP4、Krea2 ConvRot INT8）能够配合 DisTorch 使用。
 
-**当前支持：仅 Krea2 ConvRot INT8。** 其他 `weight_dtype` 尚未在 DisTorch2 下验证。
+**已在 DisTorch2 下验证：Krea2 ConvRot INT8 与 QwenImage ConvRot W4A8。** 其他 `weight_dtype` 尚未在 DisTorch2 下验证。
+
+**DisTorch2 下的 QwenImage ConvRot W4A8**（在 `qwen-image-editablitrated-v1.6_hswq_1off_r600_hybrid_convrot_w4a8.safetensors` 上实测，分配 `#cuda:0;14.0;cpu`，2 个 LoRA，8 步）：该节点为本次加载切换到 legacy `ModelPatcher`（`[HSWQ DisTorch2] legacy ModelPatcher for this load: DisTorch block placement / GPU-addressable offload is otherwise skipped by DynamicVRAM`），包以 `Standard model 13.21GB` 加载并输出 `loaded partially; 12964.25 MB usable, 12930.96 MB loaded, 594.57 MB offloaded`，LoRA 残差仍走同一 arm（`baked 600 W4A8 layers as residuals (skipped non-W4A8 keys=240)`、`terms_set=600`、6 个有效步下 `residual_layers=600` / `residual_hits=3600`）。整个运行 206.23 秒完成，HSWQ W4A8/Qwen 路径无异常。
 
 **速度 —— 本节点并非无条件比普通加载器更快。** 在 16GB 级 GPU（例如 RTX 5060 Ti 16GB）上，**简单生成用普通的 HSWQ UNet Loader 更快**。**只有当负载变重时** —— **高分辨率、多个 LoRA、ControlNet 及其他复杂组合** —— **本节点才比普通加载器更快**，因为它的速度下降更少。
 
