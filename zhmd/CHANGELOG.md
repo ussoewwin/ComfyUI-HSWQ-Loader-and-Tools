@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.0
+
+- 修复：**MOSS-Image 提示词增强节点现在也能在 Instruct checkpoint 上扩展提示词，且 CLIP INT8 GEMM 会等待权重驻留** —— 同一路径上的两个缺陷。（1）节点此前始终前置已闭合的 `<think>` 回合。Thinking checkpoint 需要它才能立即作答，但 Instruct checkpoint 会把该回合当作正文：在 Instruct 包上实测，生成在 `user` 之后即结束（4 个 token，立刻输出结束 token），耗尽整个 `max_length` 预算并原样返回请求，因而没有产出任何提示词。节点现在先尝试已闭合回合，若结果不是真正成文的提示词，则改用普通 assistant 回合重试，并保留可用的一次；Thinking 路径保持不变。（2）`patches/clip_int8_gemm/arm.py` 直接读取 `self.weight`，没有经过 `CastBiasWeightContext`，因此仍卸载在主机上的权重会直接进入 `int8_linear`，而其中的 `weight.to(device=...)` 属于主机到设备的拷贝。在 CUDA graph 捕获期间该拷贝会被拒绝（`Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned`），导致文本生成直接失败。现在仅当权重已位于计算设备上时才使用 INT8 GEMM，否则走 stock 路径，让权重经由加载器的流搬入。在两个已公开的 checkpoint（Thinking 与 Instruct ConvRot INT8）上实测：增强节点返回完整提示词，残差 GEMM 完成且不再出现捕获错误。README 已写明两种模型、已验证的 checkpoint，以及图像解析必须使用视觉语言模型。
+- 查看 [发布说明 v3.8.0](v3.8.0.md)。
+
 ## Version 3.7.9
 
 - 新增：**HSWQ UNet Loader 上的 QwenImage ConvRot W4A8** —— 新的 `QwenImage ConvRot W4A8` weight_dtype（也可经 `default` 自动检测到达，分发顺序 INT8 → NVFP4 → W4A8），面向由 `asym_w4a8_int8` 层加 `int8_tensorwise` 保护层构成的 Qwen Image 混合包。打包布局与残差机制与 Flux1 相同：打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重不在打包范围内，因此加载器只对 `img_in.weight` 做形状校验（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）；若某个包把该键也打包了，则明确报错停止。Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离（独立权重类型名、独立模块标签、无共享状态），残差计数器在每次加载时清零，`EVIDENCE` 行始终报告当前运行的覆盖（`terms_set` / `residual_layers` / `residual_hits`）。已在真实 HSWQ 包上用 DisTorch2 加载器实测：legacy `ModelPatcher` 放置、部分加载、bake 与残差统计与普通加载器路径一致。
