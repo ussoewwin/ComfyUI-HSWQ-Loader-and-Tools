@@ -1,0 +1,1194 @@
+{
+  "id": "e8f30439-267f-45de-b260-db0d114b2c85",
+  "revision": 0,
+  "last_node_id": 60,
+  "last_link_id": 89,
+  "nodes": [
+    {
+      "id": 19,
+      "type": "ResolutionSelector",
+      "pos": [
+        0.01522708451187782,
+        579.9680088721565
+      ],
+      "size": [
+        280,
+        190
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 0,
+      "mode": 0,
+      "showAdvanced": true,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": [
+            69
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": [
+            70
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "ResolutionSelector",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "widgets_values": [
+        "1:1 (Square)",
+        2,
+        16
+      ],
+      "widgets_values_named": {
+        "aspect_ratio": "1:1 (Square)",
+        "megapixels": 2,
+        "multiple": 16
+      }
+    },
+    {
+      "id": 35,
+      "type": "HSWQSaveImage",
+      "pos": [
+        2520.35905068749,
+        332.14261120965364
+      ],
+      "size": [
+        270,
+        106
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 84
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "cnr_id": "comfyui-hswq-loader-and-tools",
+        "ver": "6981e8de980bdd1a790b7fb7edfe844abc8e36f9",
+        "Node name for S&R": "HSWQSaveImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "PNG",
+        "ComfyUI",
+        95
+      ],
+      "widgets_values_named": {
+        "format": "PNG",
+        "filename_prefix": "ComfyUI",
+        "quality (JPG only)": 95
+      }
+    },
+    {
+      "id": 38,
+      "type": "PatchSageAttentionDM",
+      "pos": [
+        540.5616652438821,
+        -367.28187512682337
+      ],
+      "size": [
+        270,
+        106
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 89
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            87
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "ComfyUI-DistorchMemoryManager",
+        "ver": "86304e1b69bcb9a6a8455aa00d03f2d617303b63",
+        "Node name for S&R": "PatchSageAttentionDM",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "Flash_Attention_2",
+        false
+      ],
+      "widgets_values_named": {
+        "accel_attention": "Flash_Attention_2",
+        "allow_compile": false
+      }
+    },
+    {
+      "id": 39,
+      "type": "CLIPLoaderMultiGPU",
+      "pos": [
+        2.4573073260097544,
+        30.666944575803484
+      ],
+      "size": [
+        270,
+        106
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            71,
+            85
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-multigpu",
+        "ver": "2.6.4",
+        "Node name for S&R": "CLIPLoaderMultiGPU",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP_hswq_convrot_int8.safetensors",
+        "moss_image",
+        "cpu"
+      ],
+      "widgets_values_named": {
+        "clip_name": "Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP_hswq_convrot_int8.safetensors",
+        "type": "moss_image",
+        "device": "cpu"
+      }
+    },
+    {
+      "id": 41,
+      "type": "LoadImage",
+      "pos": [
+        -397.56005684115325,
+        -370.6356229739079
+      ],
+      "size": [
+        280,
+        102
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            78
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "LoadImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "zimage_test_00001_.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "zimage_test_00001_.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 42,
+      "type": "CR Prompt Text",
+      "pos": [
+        -504.2858587156089,
+        71.88671341194998
+      ],
+      "size": [
+        400,
+        200
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "links": [
+            75
+          ]
+        },
+        {
+          "name": "show_help",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "cnr_id": "ComfyUI_Comfyroll_CustomNodes",
+        "ver": "d78b780ae43fcf8c6b7c6505e6ffb4584281ceca",
+        "Node name for S&R": "CR Prompt Text",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "入力された画像を作る為の詳細なプロンプト作って。但し兎さんは２匹にして"
+      ],
+      "widgets_values_named": {
+        "prompt": "入力された画像を作る為の詳細なプロンプト作って。但し兎さんは２匹にして"
+      }
+    },
+    {
+      "id": 46,
+      "type": "CLIPTextEncode",
+      "pos": [
+        -500.71065907532113,
+        380.69672114802756
+      ],
+      "size": [
+        400,
+        200
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 71
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            65
+          ]
+        }
+      ],
+      "title": "Negative Prompt",
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "CLIPTextEncode",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
+      ],
+      "widgets_values_named": {
+        "text": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
+      }
+    },
+    {
+      "id": 47,
+      "type": "HSWQSampler",
+      "pos": [
+        1401.7106815779644,
+        327.95620528123834
+      ],
+      "size": [
+        346,
+        286
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 88
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 80
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 65
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 68
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            66
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-hswq-loader-and-tools",
+        "ver": "6981e8de980bdd1a790b7fb7edfe844abc8e36f9",
+        "Node name for S&R": "HSWQSampler",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        44570131201490,
+        "randomize",
+        25,
+        2.5,
+        "er_sde",
+        "simple",
+        1,
+        false
+      ],
+      "widgets_values_named": {
+        "seed": 44570131201490,
+        "control_after_generate": "randomize",
+        "steps": 25,
+        "cfg": 2.5,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1,
+        "clip_perfect_offload (Krea2 only)": false
+      }
+    },
+    {
+      "id": 50,
+      "type": "VAEDecodeTiled",
+      "pos": [
+        1799.9311543647798,
+        329.9583829385711
+      ],
+      "size": [
+        270,
+        150
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 66
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 73
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            83
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "VAEDecodeTiled",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        512,
+        64,
+        64,
+        8
+      ],
+      "widgets_values_named": {
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    {
+      "id": 51,
+      "type": "EmptySD3LatentImage",
+      "pos": [
+        372.0374657608432,
+        581.3760661827432
+      ],
+      "size": [
+        270,
+        106
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": 69
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": 70
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            68
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "EmptySD3LatentImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 52,
+      "type": "VAELoader",
+      "pos": [
+        329.83045893479334,
+        30.370631809468534
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            73
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.5",
+        "Node name for S&R": "VAELoader",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    {
+      "id": 54,
+      "type": "GoogleTranslateTextNode",
+      "pos": [
+        0.6881958278373759,
+        260.9821919433902
+      ],
+      "size": [
+        400,
+        200
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "widget": {
+            "name": "text"
+          },
+          "link": 75
+        }
+      ],
+      "outputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "links": [
+            79
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui_custom_nodes_alekpet",
+        "ver": "1.2.2",
+        "Node name for S&R": "GoogleTranslateTextNode",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "auto",
+        "en",
+        false,
+        "Manual Trasnlate",
+        ""
+      ],
+      "widgets_values_named": {
+        "from_translate": "auto",
+        "to_translate": "en",
+        "manual_translate": false,
+        "Manual Trasnlate": "Manual Trasnlate",
+        "text": ""
+      }
+    },
+    {
+      "id": 55,
+      "type": "HSWQMossImagePromptEnhancer",
+      "pos": [
+        700.5875768300153,
+        -171.09658659401177
+      ],
+      "size": [
+        400,
+        348
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 86
+        },
+        {
+          "name": "image",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 78
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": 79
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "links": [
+            80
+          ]
+        },
+        {
+          "name": "expanded_caption",
+          "type": "STRING",
+          "links": [
+            82
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-hswq-loader-and-tools",
+        "ver": "6981e8de980bdd1a790b7fb7edfe844abc8e36f9",
+        "Node name for S&R": "HSWQMossImagePromptEnhancer",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors",
+        0,
+        88473307084727,
+        0.7,
+        64,
+        0.95,
+        0.05,
+        1,
+        768,
+        "auto",
+        "Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors"
+      ],
+      "widgets_values_named": {
+        "prompt": "Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors",
+        "seed": 0,
+        "control_after_generate": 88473307084727,
+        "temperature": 0.7,
+        "top_k": 64,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "repetition_penalty": 1,
+        "max_length": 768,
+        "mtp": "auto",
+        "vision_llm": "Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors"
+      }
+    },
+    {
+      "id": 57,
+      "type": "ShowText|pysssss",
+      "pos": [
+        1202.6331528236271,
+        -169.8150179727366
+      ],
+      "size": [
+        295.7349395751953,
+        373.6516418457031
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "link": 82
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "shape": 6,
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-custom-scripts",
+        "ver": "609f3afaa74b2f88ef9ce8d939626065e3247469",
+        "Node name for S&R": "ShowText|pysssss",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        "Studio photograph of a brown and gray rabbit with upright ears, black eyes, and a white muzzle, sitting on a silver laptop keyboard with its front paws resting on the trackpad, body angled slightly toward the camera, gaze fixed forward with a curious expression, fur detailed with natural texture and subtle highlights, tail curled under its body, surrounded by a wooden desk surface with soft ambient light from a window in the background, a blurred notebook and a potted plant visible in the midground, camera positioned at eye level with a shallow depth of field blurring the background, lighting is diffused and even with a warm, neutral color temperature, no shadows or harsh highlights, overall tone is naturalistic with realistic textures, medium is digital photography, no text or branding visible in the frame. \n\nSecond rabbit: another brown and gray rabbit with similar fur pattern and ear structure, positioned slightly behind the first rabbit, sitting on the same laptop, body oriented away from the camera, head turned to the side with ears alert, front paws tucked under its body, eyes partially closed in a calm or sleepy state, tail curled under its body, no visible interaction with the first rabbit, background and lighting identical to the first scene, no text or branding visible."
+      ],
+      "widgets_values_named": {
+        "text_0": "Studio photograph of a brown and gray rabbit with upright ears, black eyes, and a white muzzle, sitting on a silver laptop keyboard with its front paws resting on the trackpad, body angled slightly toward the camera, gaze fixed forward with a curious expression, fur detailed with natural texture and subtle highlights, tail curled under its body, surrounded by a wooden desk surface with soft ambient light from a window in the background, a blurred notebook and a potted plant visible in the midground, camera positioned at eye level with a shallow depth of field blurring the background, lighting is diffused and even with a warm, neutral color temperature, no shadows or harsh highlights, overall tone is naturalistic with realistic textures, medium is digital photography, no text or branding visible in the frame. \n\nSecond rabbit: another brown and gray rabbit with similar fur pattern and ear structure, positioned slightly behind the first rabbit, sitting on the same laptop, body oriented away from the camera, head turned to the side with ears alert, front paws tucked under its body, eyes partially closed in a calm or sleepy state, tail curled under its body, no visible interaction with the first rabbit, background and lighting identical to the first scene, no text or branding visible."
+      }
+    },
+    {
+      "id": 58,
+      "type": "DisTorchPurgeVRAMV2",
+      "pos": [
+        2150.102768162331,
+        330.9456446161379
+      ],
+      "size": [
+        304,
+        226
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "anything",
+          "type": "*",
+          "link": 83
+        }
+      ],
+      "outputs": [
+        {
+          "name": "any",
+          "type": "*",
+          "links": [
+            84
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "ComfyUI-DistorchMemoryManager",
+        "ver": "86304e1b69bcb9a6a8455aa00d03f2d617303b63",
+        "Node name for S&R": "DisTorchPurgeVRAMV2",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "widgets_values": [
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        false
+      ],
+      "widgets_values_named": {
+        "purge_cache": true,
+        "purge_models": true,
+        "clear_model_patches": true,
+        "purge_seedvr2_models": false,
+        "purge_qwen3vl_models": true,
+        "purge_nunchaku_models": false,
+        "HSWQ": true,
+        "Ollama": false
+      }
+    },
+    {
+      "id": 59,
+      "type": "LoraStackerV3_10",
+      "pos": [
+        799.2687652228291,
+        335.5786975607035
+      ],
+      "size": [
+        499.076260653409,
+        222.08127108487216
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 87
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 85
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            88
+          ]
+        },
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            86
+          ]
+        }
+      ],
+      "properties": {
+        "visibleLoraCount": 1,
+        "cnr_id": "ComfyUI-NunchakuFluxLoraStacker",
+        "ver": "ff74bb0bea2c3a24ab50d2e478e736d37274fde6",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {}
+        },
+        "Node name for S&R": "LoraStackerV3_10"
+      },
+      "widgets_values": [
+        "1",
+        1,
+        true,
+        true,
+        "None",
+        1
+      ],
+      "widgets_values_named": {
+        "🔢 LoRA Count": "1",
+        "lora_count": 1,
+        "toggle_all": true,
+        "enabled_1": true,
+        "lora_name_1": "None",
+        "lora_strength_1": 1
+      }
+    },
+    {
+      "id": 60,
+      "type": "HSWQFP8E4M3UNetLoader",
+      "pos": [
+        99.3672219896958,
+        -368.263246952421
+      ],
+      "size": [
+        270,
+        82
+      ],
+      "flags": {
+        "pinned": true
+      },
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            89
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfyui-hswq-loader-and-tools",
+        "ver": "57384e7397def2f7fe257ca0bb567025f9e8fca2",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {}
+        },
+        "Node name for S&R": "HSWQFP8E4M3UNetLoader"
+      },
+      "widgets_values": [
+        "Moody-Moss-Mix-V7.1_hswq_r128_1off_s32_convrot_int8.safetensors",
+        "int8_tensorwise"
+      ],
+      "widgets_values_named": {
+        "unet_name": "Moody-Moss-Mix-V7.1_hswq_r128_1off_s32_convrot_int8.safetensors",
+        "weight_dtype": "int8_tensorwise"
+      }
+    }
+  ],
+  "links": [
+    [
+      65,
+      46,
+      0,
+      47,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      66,
+      47,
+      0,
+      50,
+      0,
+      "LATENT"
+    ],
+    [
+      68,
+      51,
+      0,
+      47,
+      3,
+      "LATENT"
+    ],
+    [
+      69,
+      19,
+      0,
+      51,
+      0,
+      "INT"
+    ],
+    [
+      70,
+      19,
+      1,
+      51,
+      1,
+      "INT"
+    ],
+    [
+      71,
+      39,
+      0,
+      46,
+      0,
+      "CLIP"
+    ],
+    [
+      73,
+      52,
+      0,
+      50,
+      1,
+      "VAE"
+    ],
+    [
+      78,
+      41,
+      0,
+      55,
+      1,
+      "IMAGE"
+    ],
+    [
+      80,
+      55,
+      0,
+      47,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      79,
+      54,
+      0,
+      55,
+      2,
+      "STRING"
+    ],
+    [
+      82,
+      55,
+      1,
+      57,
+      0,
+      "STRING"
+    ],
+    [
+      83,
+      50,
+      0,
+      58,
+      0,
+      "IMAGE"
+    ],
+    [
+      84,
+      58,
+      0,
+      35,
+      0,
+      "IMAGE"
+    ],
+    [
+      75,
+      42,
+      0,
+      54,
+      0,
+      "STRING"
+    ],
+    [
+      85,
+      39,
+      0,
+      59,
+      1,
+      "CLIP"
+    ],
+    [
+      86,
+      59,
+      1,
+      55,
+      0,
+      "CLIP"
+    ],
+    [
+      87,
+      38,
+      0,
+      59,
+      0,
+      "MODEL"
+    ],
+    [
+      88,
+      59,
+      0,
+      47,
+      0,
+      "MODEL"
+    ],
+    [
+      89,
+      60,
+      0,
+      38,
+      0,
+      "MODEL"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.38554328942953286,
+      "offset": [
+        809.8593568052773,
+        746.4247436454752
+      ]
+    },
+    "frontendVersion": "1.59.15",
+    "ue_links": [],
+    "links_added_by_ue": [],
+    "anomalous_hashes": {
+      "39_Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP_hswq_convrot_int8.safetensors": {
+        "hash": "",
+        "size": 9665636078,
+        "url": ""
+      },
+      "52_flux2-vae.safetensors": {
+        "hash": "",
+        "size": 336211292,
+        "url": ""
+      },
+      "55_Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors": {
+        "hash": "",
+        "size": 5152681382,
+        "url": ""
+      },
+      "55_Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors": {
+        "hash": "",
+        "size": 5307147656,
+        "url": ""
+      },
+      "60_Moody-Moss-Mix-V7.1_hswq_r128_1off_s32_convrot_int8.safetensors": {
+        "hash": "",
+        "size": 5657523266,
+        "url": ""
+      }
+    },
+    "VHS_latentpreview": false,
+    "VHS_latentpreviewrate": 0,
+    "VHS_MetadataImage": true,
+    "VHS_KeepIntermediate": true
+  },
+  "extensions": {
+    "seed_widgets": {
+      "47": 0,
+      "55": 1
+    },
+    "widget_idx_map": {
+      "47": {
+        "seed": 0,
+        "sampler_name": 4,
+        "scheduler": 5
+      },
+      "55": {
+        "seed": 1
+      }
+    }
+  },
+  "version": 0.4,
+  "seed_widgets": {
+    "47": 0,
+    "55": 1
+  }
+}
