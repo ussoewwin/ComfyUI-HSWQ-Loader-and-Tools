@@ -196,10 +196,16 @@ def _patch_cast_bias_weight_for_compile() -> bool:
         return True
 
     def cast_bias_weight_compile_safe(s, *args, **kwargs):
-        if torch.compiler.is_compiling():
-            kwargs = dict(kwargs)
-            kwargs["offloadable"] = False
-        return stock_cast(s, *args, **kwargs)
+        if not torch.compiler.is_compiling():
+            return stock_cast(s, *args, **kwargs)
+        # Compile time: no offload stream, but keep the 3-slot return that callers unpack.
+        kwargs = dict(kwargs)
+        kwargs["offloadable"] = False
+        result = stock_cast(s, *args, **kwargs)
+        if isinstance(result, tuple) and len(result) == 2:
+            # uncast_bias_weight -> uncast_weights(None) returns immediately (measured).
+            return (result[0], result[1], None)
+        return result
 
     cast_bias_weight_compile_safe._hswq_compile_sync_cast = True  # type: ignore[attr-defined]
     cast_bias_weight_compile_safe._hswq_stock_cast = stock_cast  # type: ignore[attr-defined]
