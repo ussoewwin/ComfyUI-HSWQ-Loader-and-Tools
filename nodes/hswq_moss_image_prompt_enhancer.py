@@ -35,6 +35,34 @@ NO_THINK_TEXT_TEMPLATE = (
     "<|im_start|>user\n{}<|im_end|>\n"
     "<|im_start|>assistant\n<think>\n\n</think>\n"
 )
+# Closing <think> before the assistant turn works for a thinking checkpoint, but an
+# Instruct checkpoint treats it as text: measured on Huihui-Qwen3-VL-4B-Instruct the
+# generation stopped after "user\n" (4 tokens, immediate end token) and no caption
+# was produced. The same checkpoint answered normally from a plain assistant turn,
+# while the thinking checkpoint needs the closed turn (measured: plain turn made it
+# ramble the reasoning into the reply until max_length). So each path tries the
+# closed turn first and falls back to the plain one when the result is unusable.
+PLAIN_VISION_TEMPLATE = (
+    "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
+PLAIN_TEXT_TEMPLATE = (
+    "<|im_start|>user\n{}<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
+_MIN_USABLE_CHARS = 40
+
+
+def _generation_usable(text) -> bool:
+    """Whether a generation is a usable caption rather than a template echo or an empty turn."""
+    body = (text or "").strip()
+    if len(body) < _MIN_USABLE_CHARS:
+        return False
+    if "<think>" in body or "</think>" in body:
+        return False
+    if body.startswith(("user", "assistant", "system")):
+        return False
+    return True
 
 
 def _partition_thinking(generated_text, clip, tokens, prompt):
@@ -49,6 +77,57 @@ def _partition_thinking(generated_text, clip, tokens, prompt):
     else:
         clean = generated_text.replace("<think>", "").strip()
         return (clean if clean else generated_text.strip()), ""
+
+
+def _generate_caption(target_clip, gen_prompt, *, image=None, max_length=4096,
+                      temperature=0.7, top_k=64, top_p=0.95, min_p=0.05,
+                      repetition_penalty=1.0, seed=0, mtp_flag=False):
+    """Expand a request into a caption, for both instruct and thinking checkpoints.
+
+    The closed `<think>` turn is tried first because it is what a thinking
+    checkpoint needs. An instruct checkpoint answers that turn with nothing usable,
+    so the plain assistant turn is tried next. Whichever result passes
+    `_generation_usable` is returned; otherwise the longer of the two is, so a
+    partial caption still beats echoing the request.
+    """
+    templates = [NO_THINK_VISION_TEMPLATE, PLAIN_VISION_TEMPLATE] if image is not None \
+        else [NO_THINK_TEXT_TEMPLATE, PLAIN_TEXT_TEMPLATE]
+    best = ""
+    for tpl in templates:
+        tokens = target_clip.tokenize(
+            gen_prompt,
+            image=image,
+            min_length=1,
+            thinking=False,
+            llama_template=tpl,
+            system_prompt=MOSS_IMAGE_SYSTEM_PROMPT,
+        )
+        generated_ids = target_clip.generate(
+            tokens,
+            do_sample=True,
+            max_length=max_length,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=0.0,
+            seed=seed,
+            mtp=mtp_flag,
+        )
+        generated_text = target_clip.decode(generated_ids)
+        expanded, _reasoning = _partition_thinking(generated_text, target_clip, tokens, gen_prompt)
+        candidate = (expanded or "").strip()
+        if _generation_usable(candidate):
+            return candidate
+        if len(candidate) > len(best):
+            best = candidate
+    logger.warning(
+        "[HSWQMossImagePromptEnhancer] no usable caption from %d template attempt(s); "
+        "using the longest result (%d chars)",
+        len(templates), len(best),
+    )
+    return best
 
 
 _VISION_CLIP_CACHE = {}
@@ -129,32 +208,21 @@ class HSWQMossImagePromptEnhancer:
                 vision_clip = _get_vision_clip(vision_llm)
                 gen_prompt = prompt if prompt.strip() else "Describe this image in detailed visual English suitable for an image generation prompt."
                 # Thinkingモデル対策: アシスタント末尾に空の <think>\n\n</think>\n を閉じるテンプレートを明示投入
-                chosen_template = NO_THINK_VISION_TEMPLATE if image is not None else NO_THINK_TEXT_TEMPLATE
-                tokens = vision_clip.tokenize(
+                expanded = _generate_caption(
+                    vision_clip,
                     gen_prompt,
                     image=image,
-                    min_length=1,
-                    thinking=False,
-                    llama_template=chosen_template,
-                    system_prompt=MOSS_IMAGE_SYSTEM_PROMPT,
-                )
-                generated_ids = vision_clip.generate(
-                    tokens,
-                    do_sample=True,
                     max_length=max_length,
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
                     min_p=min_p,
                     repetition_penalty=repetition_penalty,
-                    presence_penalty=0.0,
                     seed=seed,
-                    mtp=mtp_flag,
+                    mtp_flag=mtp_flag,
                 )
-                generated_text = vision_clip.decode(generated_ids)
-                expanded, _reasoning = _partition_thinking(generated_text, vision_clip, tokens, gen_prompt)
-                if expanded and expanded.strip():
-                    caption = expanded.strip()
+                if expanded:
+                    caption = expanded
             except Exception as e:
                 logger.exception(
                     f"[HSWQMossImagePromptEnhancer] Vision LLM ({vision_llm}) generation failed: {e}"
@@ -163,30 +231,21 @@ class HSWQMossImagePromptEnhancer:
         elif prompt.strip():
             # 2. Vision LLMが'none'の場合は、従来のMOSS-Image Qwen3.5-9Bでテキスト拡張
             try:
-                tokens = clip.tokenize(
+                expanded = _generate_caption(
+                    clip,
                     prompt,
                     image=image,
-                    min_length=1,
-                    thinking=False,
-                    system_prompt=MOSS_IMAGE_SYSTEM_PROMPT,
-                )
-                generated_ids = clip.generate(
-                    tokens,
-                    do_sample=True,
                     max_length=max_length,
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
                     min_p=min_p,
                     repetition_penalty=repetition_penalty,
-                    presence_penalty=0.0,
                     seed=seed,
-                    mtp=mtp_flag,
+                    mtp_flag=mtp_flag,
                 )
-                generated_text = clip.decode(generated_ids)
-                expanded, _reasoning = _partition_thinking(generated_text, clip, tokens, prompt)
-                if expanded and expanded.strip():
-                    caption = expanded.strip()
+                if expanded:
+                    caption = expanded
             except Exception as e:
                 logger.exception(
                     f"[HSWQMossImagePromptEnhancer] MOSS-Image CLIP generation failed: {e}"
