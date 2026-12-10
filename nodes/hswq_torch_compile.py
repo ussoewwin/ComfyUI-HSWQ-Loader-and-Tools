@@ -156,6 +156,62 @@ def _is_moss_image_model(diffusion_model) -> bool:
 _CAST_STREAM_PATCHED = False
 
 
+_INT8_OPAQUE_PATCHED = False
+
+
+def _patch_int8_linear_for_compile() -> bool:
+    """Make ``comfy_kitchen.int8_linear`` opaque to dynamo, as PyTorch asks for.
+
+    ``comfy_kitchen``'s INT8 GEMM hands its tensors to a nanobind kernel through
+    ``tensor.__dlpack__(stream=-1)`` (``comfy_kitchen/backends/cuda/__init__.py`` L622).
+    dynamo traces into that call and applies ``__dlpack__`` to a FakeTensor, which has
+    no data pointer. Measured on the MOSS-Image ConvRot INT8 pack::
+
+        torch._dynamo.exc.TorchRuntimeError: RuntimeError when making fake tensor call
+          call_method __dlpack__(*(FakeTensor(..., size=(1088, 16384), dtype=torch.bfloat16),),
+                                 **{'stream': -1}): got RuntimeError("Cannot access data
+          pointer of Tensor (e.g. FakeTensor, FunctionalTensor). If you're using
+          torch.compile/export/fx, it is likely that we are erroneously tracing into a
+          custom kernel. To fix this, please wrap the custom kernel into an opaque
+          custom op.")
+          from user code:
+            comfy_kitchen/__init__.py:1186  return impl(**kwargs)
+            comfy_kitchen/backends/cuda/__init__.py:2280  _wrap_for_dlpack(x_2d)
+
+    PyTorch's own message names the fix: make the custom kernel opaque. This marks the
+    ``comfy_kitchen.int8_linear`` Python entry point as such, so dynamo stops at it and
+    the GEMM runs eagerly inside the compiled graph. Every other operation in the block
+    is still compiled, and no arithmetic is changed.
+    """
+    global _INT8_OPAQUE_PATCHED
+    if _INT8_OPAQUE_PATCHED:
+        return True
+
+    try:
+        import comfy_kitchen as _ck
+    except Exception as exc:
+        logger.warning("[HSWQ TorchCompile] comfy_kitchen unavailable: %s", exc)
+        return False
+
+    stock = getattr(_ck, "int8_linear", None)
+    if stock is None:
+        return False
+    if getattr(stock, "_hswq_opaque_int8_linear", False):
+        _INT8_OPAQUE_PATCHED = True
+        return True
+
+    opaque = torch._dynamo.disable(stock)
+    opaque._hswq_opaque_int8_linear = True  # type: ignore[attr-defined]
+    opaque._hswq_stock_int8_linear = stock  # type: ignore[attr-defined]
+    _ck.int8_linear = opaque
+    _INT8_OPAQUE_PATCHED = True
+    logger.info(
+        "[HSWQ TorchCompile] comfy_kitchen.int8_linear is opaque to dynamo "
+        "(its __dlpack__ hand-off to the nanobind kernel cannot be traced)"
+    )
+    return True
+
+
 def _patch_cast_bias_weight_for_compile() -> bool:
     """Kept as a no-op: ``comfy.ops.cast_bias_weight`` is used exactly as ComfyUI ships it.
 
@@ -421,6 +477,7 @@ class HSWQTorchCompileModel:
         if patch_distorch_weight_cast:
             _patch_distorch_ops_for_compile()
         _patch_cast_bias_weight_for_compile()
+        _patch_int8_linear_for_compile()
         _protect_moss_malloc_graph(diffusion_model)
 
         if compile_scope == "whole_model":
