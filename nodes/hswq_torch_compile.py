@@ -403,16 +403,16 @@ class HSWQTorchCompileModel:
                         "tooltip": "Kept for saved workflows. comfy.ops / comfy_aimdo module globals are left as ComfyUI ships them, so this switch changes nothing.",
                     },
                 ),
+                "debug_compile_keys": (
+                    "BOOLEAN",
+                    {"default": False, "tooltip": "Log compile keys"},
+                ),
                 "compile_scope": (
                     ["per_block", "whole_model"],
                     {
                         "default": "per_block",
                         "tooltip": "Which modules torch.compile is applied to. per_block compiles every transformer block separately; whole_model compiles the diffusion model as one graph. Both run torch.compile.",
                     },
-                ),
-                "debug_compile_keys": (
-                    "BOOLEAN",
-                    {"default": False, "tooltip": "Log compile keys"},
                 ),
             },
             "optional": {
