@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 import torch
 
@@ -46,70 +47,62 @@ _INDUCTOR_COMFY_HARDENED = False
 
 
 def _configure_inductor_for_comfy() -> None:
-    """Force serial inductor compile so spawn workers never re-import main.py.
+    """Give inductor's compile workers a ``sys.path`` where ComfyUI's ``utils`` is a package.
 
-    ComfyUI ``nodes.py`` does ``sys.path.insert(0, .../comfy)``. Spawn children
-    inherit that path; ``import utils`` then binds ``comfy/utils.py`` (module)
-    instead of ``ComfyUI/utils/`` (package) → ``utils.install_util`` fails.
+    ComfyUI's ``nodes.py`` inserts ``ComfyUI/comfy`` at the front of ``sys.path``
+    (L2365), so ``import utils`` binds ``ComfyUI/comfy/utils.py`` — a module, not a
+    package — and ``utils.install_util`` fails with ``No module named
+    'utils.install_util'; 'utils' is not a package``. Measured with that path order.
+
+    torch builds the worker's ``PYTHONPATH`` from the parent process, and
+    ``python_subprocess_env()`` prefers ``TORCH_CUSTOM_PYTHONPATH`` over its own
+    construction when that variable is set. So this node sets
+    ``TORCH_CUSTOM_PYTHONPATH`` to the parent's ``sys.path`` with ``ComfyUI/comfy``
+    removed, which leaves the ComfyUI root ahead of everything else for the worker.
+    Measured result: the worker resolves ``utils`` to ``ComfyUI/utils/__init__.py``,
+    ``utils.install_util`` imports, and ``comfy.utils`` still resolves to
+    ``ComfyUI/comfy/utils.py``. The parent process keeps its own ``sys.path`` untouched.
+
+    Nothing else is changed. Thread count, worker start method, GEMM pipeline
+    autotuning, subproc autotuning and the compile / autotune pools of other nodes are
+    all left exactly as torch and ComfyUI provide them.
     """
     global _INDUCTOR_COMFY_HARDENED
     if _INDUCTOR_COMFY_HARDENED:
         return
     _INDUCTOR_COMFY_HARDENED = True
 
-    # Env wins for inductor decide_*; set before touching config when possible.
-    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
-    # Avoid ProcessPoolExecutor(spawn) path used when worker_start_method=spawn.
-    os.environ.setdefault("TORCHINDUCTOR_WORKER_START", "subprocess")
-    os.environ.pop("TORCHINDUCTOR_PIPELINE_GEMM_AUTOTUNING", None)
-    os.environ.pop("TORCHINDUCTOR_AUTOTUNE_IN_SUBPROC", None)
-
     try:
-        import torch._inductor.config as inductor_config
-    except Exception as e:
-        logger.warning("[HSWQ TorchCompile] could not import inductor config: %s", e)
+        import comfy as _comfy_pkg
+
+        # ``comfy`` can resolve as a namespace package (__file__ is None), so take the
+        # directory from __path__ and fall back to __file__.
+        pkg_file = getattr(_comfy_pkg, "__file__", None)
+        if pkg_file:
+            comfy_dir = os.path.dirname(os.path.abspath(pkg_file))
+        else:
+            paths = list(getattr(_comfy_pkg, "__path__", ()) or ())
+            if not paths:
+                raise RuntimeError("comfy has neither __file__ nor __path__")
+            comfy_dir = os.path.abspath(paths[0])
+        comfy_root = os.path.dirname(comfy_dir)
+    except Exception as exc:
+        logger.warning(
+            "[HSWQ TorchCompile] could not locate the ComfyUI root for compile workers: %s",
+            exc,
+        )
         return
 
-    prev_threads = getattr(inductor_config, "compile_threads", None)
-    prev_start = getattr(inductor_config, "worker_start_method", None)
-    inductor_config.compile_threads = 1
-    if hasattr(inductor_config, "worker_start_method"):
-        # subprocess uses compile_worker.__main__, not ComfyUI main.py.
-        inductor_config.worker_start_method = "subprocess"
-    if hasattr(inductor_config, "pipeline_max_autotune_gemm"):
-        inductor_config.pipeline_max_autotune_gemm = False
-    if hasattr(inductor_config, "autotune_in_subproc"):
-        inductor_config.autotune_in_subproc = False
-
-    # Drop any already-warmed spawn ProcessPool (e.g. SeedVR2 raised threads).
-    try:
-        from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
-
-        shutdown_compile_workers()
-        if hasattr(AsyncCompile.process_pool, "cache_clear"):
-            AsyncCompile.process_pool.cache_clear()
-        if hasattr(AsyncCompile.pool, "cache_clear"):
-            AsyncCompile.pool.cache_clear()
-    except Exception as e:
-        logger.debug("[HSWQ TorchCompile] compile worker shutdown skipped: %s", e)
-
-    try:
-        from torch._inductor.autotune_process import AutotuneProcessPool
-
-        if hasattr(AutotuneProcessPool, "shutdown_instance"):
-            AutotuneProcessPool.shutdown_instance()
-        elif getattr(AutotuneProcessPool, "_instance", None) is not None:
-            AutotuneProcessPool._instance = None
-    except Exception:
-        pass
-
+    kept = [p for p in sys.path if os.path.abspath(p or os.curdir) != comfy_dir]
+    if comfy_root not in kept:
+        kept.insert(0, comfy_root)
+    os.environ["TORCH_CUSTOM_PYTHONPATH"] = os.pathsep.join(kept)
     logger.info(
-        "[HSWQ TorchCompile] inductor hardened for ComfyUI "
-        "(compile_threads %s→1, worker_start_method %s→subprocess, "
-        "pipeline/autotune_subproc off)",
-        prev_threads,
-        prev_start,
+        "[HSWQ TorchCompile] compile workers resolve 'utils' from %s "
+        "(ComfyUI/comfy removed from their path; inductor settings untouched)",
+        comfy_root,
     )
+
 
 # Layer container names used by Z-Image / Lumina2 / Flux-family / Wan, etc.
 _LAYER_ATTR_NAMES = (
