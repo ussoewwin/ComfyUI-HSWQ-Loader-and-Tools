@@ -157,6 +157,17 @@ def _enable_int8_gemm_for_clip_text() -> bool:
                                        want_requant=False, weight_only_quant=False):
             w = self.weight
             if isinstance(w, QuantizedTensor) and getattr(w, "_layout_cls", None) == "TensorWiseINT8Layout":
+                if w.device != input.device:
+                    # The weight is not resident on the compute device, so it is
+                    # still offloaded (dynamic VRAM / vbar). int8_linear ends in
+                    # `weight.to(device=x.device)`, a host-to-device copy, which
+                    # CUDA graph capture rejects ("Cannot copy between CPU and
+                    # CUDA tensors during CUDA graph capture unless the CPU tensor
+                    # is pinned"). Defer to the stock body: its CastBiasWeightContext
+                    # brings the weight over on the loader's stream before it
+                    # dequantizes. The INT8 GEMM resumes as soon as the weight is
+                    # resident on the compute device.
+                    return _orig_fccw(self, input, compute_dtype, want_requant, weight_only_quant)
                 qdata, scale = TensorWiseINT8Layout.get_plain_tensors(w)
                 bias = self.bias
                 if bias is not None:
