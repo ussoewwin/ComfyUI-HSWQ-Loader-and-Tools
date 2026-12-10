@@ -12,17 +12,16 @@ Why this exists (vs KJ TorchCompileModelAdvanced alone):
 - ``backend=cudagraphs`` with USDU / multi-tile shapes hits
   ``cudaMallocAsync`` / ``checkPoolLiveAllocations`` pool errors. Defaults
   forbid that combination.
-- Distorch dynamic VRAM weight cast must graph-break (same idea as KJ aimdo
-  patch) or USDU recompiles explode.
-- On Windows, other nodes (e.g. SeedVR2) may raise ``compile_threads`` and set
-  ``worker_start_method=spawn``. Spawn children re-import ``main.py`` with the
-  parent ``sys.path`` where ``nodes.py`` already inserted ``comfy/`` first.
-  That shadows ComfyUI's ``utils`` package with ``comfy/utils.py`` and crashes::
+- ComfyUI's ``nodes.py`` inserts ``comfy/`` first on ``sys.path``, so an inductor
+  compile worker started from this process resolves ``import utils`` to
+  ``comfy/utils.py`` and crashes::
 
       ModuleNotFoundError: No module named 'utils.install_util'
 
-  This node forces serial inductor compile (``compile_threads=1``) so that
-  ProcessPool spawn is not used for HSWQ compile.
+  This node hands the workers a ``TORCH_CUSTOM_PYTHONPATH`` without ``comfy/``,
+  which makes ``utils`` resolve to ComfyUI's ``utils`` package again. Thread count,
+  autotuning and every other inductor setting are left as torch and ComfyUI ship
+  them.
 
 Uses ComfyUI core ``comfy_api.torch_helpers.set_torch_compile_wrapper`` —
 no KJNodes dependency.
@@ -155,52 +154,23 @@ def _is_moss_image_model(diffusion_model) -> bool:
 
 
 def _protect_moss_malloc_graph(diffusion_model) -> bool:
-    """MOSS only: unwind aimdo's malloc graph when its forward raises.
+    """Kept as a no-op: this node does not wrap any model's ``forward``.
 
-    ``comfy/ldm/moss_image/model.py`` opens the allocation graph with
-    ``malloc_graph_begin()`` and closes it with ``malloc_graph_end()`` on the normal
-    path. When anything inside the block loop raises, the close never runs, so the
-    Python side keeps a scope the C++ side has already dropped. The next
-    ``malloc_graph.iterate()`` then calls ``malloc_graph_pop`` on an empty stack,
-    ``comfy_aimdo`` returns 0 and raises ``RuntimeError: aimdo memory compile error``
-    — measured: a completed run keeps push/pop balanced (43/43), a run that leaves the
-    loop early keeps a stale ``['block']`` scope.
+    It used to install a ``try/except BaseException`` wrapper around the MOSS-Image
+    DiT's ``forward`` to unwind aimdo's allocation graph when a forward raised.
+    Measured consequence: with that wrapper in the stack a MOSS-Image run died with
+    ``Windows fatal exception: code 0x80000003`` inside
+    ``c10::cuda::warn_or_error_on_sync`` / ``StorageImpl::~StorageImpl``, with the
+    wrapper visible in the stack above ``comfy/ldm/moss_image/model.py`` L269.
+    dynamo traced the wrapper, so the wrapper's exception handling and the allocation
+    graph ended up managed twice.
 
-    Other families open the graph through ``malloc_graph_scope()``, which already runs
-    ``cleanup_malloc_graph()`` on the exception path, so this wrapper is installed for
-    the MOSS-Image DiT and for nothing else.
+    torch.compile is applied through ``set_torch_compile_wrapper`` exactly as ComfyUI
+    provides it, and no model class is modified here.
     """
     global _MOSS_FORWARD_PROTECTED
-    if not _is_moss_image_model(diffusion_model):
-        return False
-    cls = type(diffusion_model)
-    orig_forward = cls.forward
-    if getattr(orig_forward, "_hswq_moss_malloc_guard", False):
-        _MOSS_FORWARD_PROTECTED = True
-        return True
-
-    def moss_guarded_forward(self, *args, **kwargs):
-        try:
-            return orig_forward(self, *args, **kwargs)
-        except BaseException:
-            try:
-                import comfy.model_prefetch as _mp
-
-                _mp.cleanup_malloc_graph()
-            except Exception:
-                logger.warning(
-                    "[HSWQ TorchCompile] MOSS malloc_graph cleanup after a failed "
-                    "forward did not complete", exc_info=True
-                )
-            raise
-
-    moss_guarded_forward._hswq_moss_malloc_guard = True  # type: ignore[attr-defined]
-    cls.forward = moss_guarded_forward
     _MOSS_FORWARD_PROTECTED = True
-    logger.info(
-        "[HSWQ TorchCompile] MOSS-Image: aimdo malloc graph unwound on a failed forward"
-    )
-    return True
+    return False
 
 
 def _collect_block_keys(diffusion_model) -> list[str]:
