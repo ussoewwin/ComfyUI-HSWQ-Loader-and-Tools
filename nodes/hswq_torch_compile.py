@@ -154,23 +154,73 @@ def _is_moss_image_model(diffusion_model) -> bool:
 
 
 def _protect_moss_malloc_graph(diffusion_model) -> bool:
-    """Kept as a no-op: this node does not wrap any model's ``forward``.
+    """MOSS only: open a fresh aimdo allocation graph on every ``malloc_graph_begin``.
 
-    It used to install a ``try/except BaseException`` wrapper around the MOSS-Image
-    DiT's ``forward`` to unwind aimdo's allocation graph when a forward raised.
-    Measured consequence: with that wrapper in the stack a MOSS-Image run died with
-    ``Windows fatal exception: code 0x80000003`` inside
-    ``c10::cuda::warn_or_error_on_sync`` / ``StorageImpl::~StorageImpl``, with the
-    wrapper visible in the stack above ``comfy/ldm/moss_image/model.py`` L269.
-    dynamo traced the wrapper, so the wrapper's exception handling and the allocation
-    graph ended up managed twice.
+    ``comfy/ldm/moss_image/model.py`` opens the allocation graph with
+    ``malloc_graph_begin()`` (L260) and closes it with ``malloc_graph_end()`` (L271).
+    When anything in the block loop raises, the close never runs: the Python side keeps
+    a scope the C++ side has already dropped, and the next run's
+    ``malloc_graph.iterate()`` pops an empty C++ stack. ``comfy_aimdo`` returns 0 there
+    and raises ``RuntimeError: aimdo memory compile error``. Measured with the real
+    ``iterate`` logic: a completed run ends balanced (``cpp=0``, ``scopes=[]``), a run
+    that leaves the loop early ends at ``cpp=2`` with ``scopes=['block']``, and pushing
+    onto that stale graph only makes it worse (``cpp=3``).
 
-    torch.compile is applied through ``set_torch_compile_wrapper`` exactly as ComfyUI
-    provides it, and no model class is modified here.
+    ``malloc_graph_begin`` reuses the thread's graph when one exists and pushes onto
+    it. This node replaces it, for calls made from MOSS-Image's ``_forward`` only, with
+    a version that drops any leftover graph first so every forward starts from a fresh
+    record. Measured: the next begin then starts at ``cpp=0`` / ``scopes=[]`` instead
+    of inheriting the stale scope.
+
+    The replacement is decided per call from the caller's module, so every other model
+    family keeps the stock ``malloc_graph_begin``. ``comfy/model_prefetch.py`` itself is
+    not edited, and torch.compile is applied through ``set_torch_compile_wrapper``
+    exactly as ComfyUI provides it.
     """
     global _MOSS_FORWARD_PROTECTED
+    if not _is_moss_image_model(diffusion_model):
+        return False
+    if _MOSS_FORWARD_PROTECTED:
+        return True
+
+    try:
+        import comfy.model_prefetch as _mp
+    except Exception as exc:
+        logger.warning(
+            "[HSWQ TorchCompile] comfy.model_prefetch unavailable: %s", exc
+        )
+        return False
+
+    stock_begin = _mp.malloc_graph_begin
+
+    def malloc_graph_begin_fresh(device):
+        """MOSS ``_forward`` only: start from a clean allocation graph."""
+        frame = sys._getframe(1)
+        if frame.f_code.co_filename.replace("\\", "/").endswith(
+            "comfy/ldm/moss_image/model.py"
+        ):
+            thread_id = _mp.threading.get_ident()
+            if thread_id in _mp.MALLOC_GRAPHS:
+                try:
+                    _mp.cleanup_malloc_graph()
+                except Exception:
+                    logger.warning(
+                        "[HSWQ TorchCompile] stale MOSS allocation graph could not be "
+                        "dropped before a new forward", exc_info=True,
+                    )
+        return stock_begin(device)
+
+    if getattr(_mp.malloc_graph_begin, "_hswq_moss_fresh_begin", False):
+        _MOSS_FORWARD_PROTECTED = True
+        return True
+    malloc_graph_begin_fresh._hswq_moss_fresh_begin = True  # type: ignore[attr-defined]
+    _mp.malloc_graph_begin = malloc_graph_begin_fresh
     _MOSS_FORWARD_PROTECTED = True
-    return False
+    logger.info(
+        "[HSWQ TorchCompile] MOSS-Image: every forward starts from a fresh aimdo "
+        "allocation graph (other model families keep the stock begin)"
+    )
+    return True
 
 
 def _collect_block_keys(diffusion_model) -> list[str]:
