@@ -344,7 +344,14 @@ class HSWQTorchCompileModel:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Mark comfy.ops cast_bias_weight etc. as eager (Distorch / dynamic VRAM).",
+                        "tooltip": "Kept for saved workflows. comfy.ops / comfy_aimdo module globals are left as ComfyUI ships them, so this switch changes nothing.",
+                    },
+                ),
+                "compile_scope": (
+                    ["per_block", "whole_model"],
+                    {
+                        "default": "per_block",
+                        "tooltip": "Which modules torch.compile is applied to. per_block compiles every transformer block separately; whole_model compiles the diffusion model as one graph. Both run torch.compile.",
                     },
                 ),
                 "debug_compile_keys": (
@@ -374,6 +381,7 @@ class HSWQTorchCompileModel:
         force_parameter_static_shapes,
         patch_distorch_weight_cast,
         debug_compile_keys,
+        compile_scope="per_block",
         disable_dynamic_vram=False,
         **_kwargs,
     ):
@@ -415,8 +423,10 @@ class HSWQTorchCompileModel:
         _patch_cast_bias_weight_for_compile()
         _protect_moss_malloc_graph(diffusion_model)
 
-        # Always compile per transformer block (former toggle default ON).
-        compile_key_list = _collect_block_keys(diffusion_model)
+        if compile_scope == "whole_model":
+            compile_key_list = ["diffusion_model"]
+        else:
+            compile_key_list = _collect_block_keys(diffusion_model)
         if not compile_key_list:
             logger.warning(
                 "[HSWQ TorchCompile] No known transformer blocks found; "
