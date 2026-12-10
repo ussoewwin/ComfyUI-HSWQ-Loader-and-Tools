@@ -153,6 +153,65 @@ def _is_moss_image_model(diffusion_model) -> bool:
     return diffusion_model is MOSSImage
 
 
+_CAST_STREAM_PATCHED = False
+
+
+def _patch_cast_bias_weight_for_compile() -> bool:
+    """Make ``comfy.ops.cast_bias_weight`` traceable by inductor while torch.compile runs.
+
+    ``cast_bias_weight(..., offloadable=True)`` takes ``get_offload_stream(device)``,
+    transfers the weight on that stream, synchronises it, and returns the stream in the
+    third tuple slot so ``uncast_bias_weight`` can release it. ComfyUI's own comment
+    calls ``offloadable=False`` the legacy mode that keeps the weight cast synchronous.
+
+    MOSS-Image's ``attention`` calls this with ``offloadable=True`` for ``q_norm`` /
+    ``k_norm``. Under dynamo the traced code therefore crosses a CUDA stream, which
+    inductor cannot generate: a MOSS-Image run died in
+    ``c10::cuda::warn_or_error_on_sync`` with ``Windows fatal exception: code
+    0x80000003``, raised from ``comfy/ldm/moss_image/model.py`` L148 (the ``attention``
+    call) under ``torch._dynamo.eval_frame.compile_wrapper``.
+
+    This wraps ``comfy.ops.cast_bias_weight`` so that, while ``torch.compiler.is_compiling()``
+    is true, the call is made with ``offloadable=False``. The cast stays synchronous and
+    no stream is handed back, so the cast / uncast pair still closes and the arithmetic is
+    unchanged. Outside compilation the stock call is used, and ``comfy/ops.py`` itself is
+    not edited. ``comfy.ops.uncast_bias_weight`` is left alone: it releases a stream that
+    is ``None`` when the weight was not offloaded, which it already handles.
+    """
+    global _CAST_STREAM_PATCHED
+    if _CAST_STREAM_PATCHED:
+        return True
+
+    try:
+        import comfy.ops as _ops
+    except Exception as exc:
+        logger.warning("[HSWQ TorchCompile] comfy.ops unavailable: %s", exc)
+        return False
+
+    stock_cast = getattr(_ops, "cast_bias_weight", None)
+    if stock_cast is None:
+        return False
+    if getattr(stock_cast, "_hswq_compile_sync_cast", False):
+        _CAST_STREAM_PATCHED = True
+        return True
+
+    def cast_bias_weight_compile_safe(s, *args, **kwargs):
+        if torch.compiler.is_compiling():
+            kwargs = dict(kwargs)
+            kwargs["offloadable"] = False
+        return stock_cast(s, *args, **kwargs)
+
+    cast_bias_weight_compile_safe._hswq_compile_sync_cast = True  # type: ignore[attr-defined]
+    cast_bias_weight_compile_safe._hswq_stock_cast = stock_cast  # type: ignore[attr-defined]
+    _ops.cast_bias_weight = cast_bias_weight_compile_safe
+    _CAST_STREAM_PATCHED = True
+    logger.info(
+        "[HSWQ TorchCompile] weight casts run synchronously while torch.compile traces "
+        "(offload stream is not crossed under inductor)"
+    )
+    return True
+
+
 def _protect_moss_malloc_graph(diffusion_model) -> bool:
     """MOSS only: open a fresh aimdo allocation graph on every ``malloc_graph_begin``.
 
@@ -386,6 +445,7 @@ class HSWQTorchCompileModel:
 
         if patch_distorch_weight_cast:
             _patch_distorch_ops_for_compile()
+        _patch_cast_bias_weight_for_compile()
         _protect_moss_malloc_graph(diffusion_model)
 
         # Always compile per transformer block (former toggle default ON).
