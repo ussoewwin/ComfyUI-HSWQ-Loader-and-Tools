@@ -478,6 +478,7 @@ A specialized prompt expansion and text encoding node for MOSS-Image models. Fun
 - **Inputs**: `clip` (CLIP, Qwen3.5-9B loaded via CLIPLoader with `type="moss_image"`), `prompt` (STRING), `seed`, `temperature` (default 0.7), `top_k` (64), `top_p` (0.95), `min_p` (0.05), `repetition_penalty` (1.0), `max_length` (4096), `mtp` (`auto`), `vision_llm` (dropdown of `models/clip` or `none`); optional `image` (IMAGE)
 - **Outputs**: `conditioning` (CONDITIONING), `expanded_caption` (STRING)
 - **Category**: `conditioning/moss_image`
+- **Example workflow**: [`example_workflows/moss t2i.json`](example_workflows/moss%20t2i.json) wires this node into a complete MOSS-Image text-to-image graph — its `expanded_caption` feeds `CLIPTextEncode`, and its `conditioning` goes straight to `HSWQ Sampler`.
 
 ## Changelog
 

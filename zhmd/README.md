@@ -478,6 +478,7 @@ ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面�
 - **输入**：`clip`（CLIP，通过 CLIPLoader 以 `type="moss_image"` 加载的 Qwen3.5-9B）、`prompt`（STRING）、`seed`、`temperature`（默认 0.7）、`top_k`（64）、`top_p`（0.95）、`min_p`（0.05）、`repetition_penalty`（1.0）、`max_length`（4096）、`mtp`（`auto`）、`vision_llm`（`models/clip` 下拉菜单或 `none`）；可选 `image`（IMAGE）
 - **输出**：`conditioning`（CONDITIONING）、`expanded_caption`（STRING）
 - **分类**：`conditioning/moss_image`
+- **示例工作流**：[`example_workflows/moss t2i.json`](../example_workflows/moss%20t2i.json) 把本节点接入完整的 MOSS-Image 文生图流程 —— `expanded_caption` 连接到 `CLIPTextEncode`，`conditioning` 直接送入 `HSWQ Sampler`。
 
 ## 更新日志
 
