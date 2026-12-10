@@ -275,7 +275,7 @@ def _protect_moss_malloc_graph(diffusion_model) -> bool:
 
     stock_begin = _mp.malloc_graph_begin
 
-    def malloc_graph_begin_fresh(device):
+    def _malloc_graph_begin_fresh_impl(device):
         """MOSS ``_forward`` only: start from a clean allocation graph."""
         frame = sys._getframe(1)
         if frame.f_code.co_filename.replace("\\", "/").endswith(
@@ -291,6 +291,13 @@ def _protect_moss_malloc_graph(diffusion_model) -> bool:
                         "dropped before a new forward", exc_info=True,
                     )
         return stock_begin(device)
+
+    # Opaque to dynamo. ``malloc_graph_begin`` hands ``current_stream(device)`` to
+    # ``comfy_aimdo.malloc_graph.record``, which reads ``stream.cuda_stream``. Traced by
+    # dynamo, ``current_stream`` yields a ``torch.Stream`` that has no ``cuda_stream``
+    # (measured: eager returns ``torch.cuda.Stream``), and record raises
+    # ``AttributeError: 'torch.Stream' object has no attribute 'cuda_stream'``.
+    malloc_graph_begin_fresh = torch._dynamo.disable(_malloc_graph_begin_fresh_impl)
 
     if getattr(_mp.malloc_graph_begin, "_hswq_moss_fresh_begin", False):
         _MOSS_FORWARD_PROTECTED = True
