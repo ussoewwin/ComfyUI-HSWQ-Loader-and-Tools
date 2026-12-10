@@ -126,36 +126,88 @@ _LAYER_ATTR_NAMES = (
 
 
 def _patch_distorch_ops_for_compile() -> None:
-    """Mark Distorch / weight-cast helpers as eager graph breaks under dynamo."""
+    """No-op: this node does not rewrite ComfyUI module globals.
+
+    It used to replace ``comfy.ops.cast_bias_weight`` / ``uncast_bias_weight`` /
+    ``cast_modules_with_vbar`` / ``resolve_cast_module_with_vbar`` and
+    ``comfy_aimdo.torch.get_tensor_from_raw_ptr`` with ``torch._dynamo.disable``
+    wrappers. Those names sit on the load path shared by every model family, so the
+    replacement changed behaviour for models that never enabled this node. Nothing of
+    that kind is applied here; torch.compile itself is unchanged.
+    """
     global _DISTORCH_COMPILE_PATCHED
     if _DISTORCH_COMPILE_PATCHED:
         return
     _DISTORCH_COMPILE_PATCHED = True
-    try:
-        import comfy.ops as ops
-    except ImportError:
-        return
-    names = (
-        "cast_bias_weight",
-        "uncast_bias_weight",
-        "cast_modules_with_vbar",
-        "resolve_cast_module_with_vbar",
-    )
-    for name in names:
-        fn = getattr(ops, name, None)
-        if fn is not None and callable(fn):
-            setattr(ops, name, torch._dynamo.disable(fn))
-    try:
-        import comfy_aimdo.torch as _at
-
-        if hasattr(_at, "get_tensor_from_raw_ptr"):
-            _at.get_tensor_from_raw_ptr = torch._dynamo.disable(_at.get_tensor_from_raw_ptr)
-    except Exception:
-        pass
     logger.info(
-        "[HSWQ TorchCompile] marked comfy.ops weight-cast helpers as eager "
-        "(Distorch / dynamic VRAM recompile reduction)"
+        "[HSWQ TorchCompile] comfy.ops / comfy_aimdo module globals left untouched"
     )
+
+
+_MOSS_FORWARD_PROTECTED = False
+
+
+def _is_moss_image_model(diffusion_model) -> bool:
+    """True only for ComfyUI's MOSS-Image DiT, compared against its own class."""
+    if diffusion_model is None:
+        return False
+    try:
+        from comfy.ldm.moss_image.model import MOSSImage
+    except Exception:
+        return False
+    if isinstance(diffusion_model, MOSSImage):
+        return True
+    # A wrapper may hold the DiT as the class object itself.
+    return diffusion_model is MOSSImage
+
+
+def _protect_moss_malloc_graph(diffusion_model) -> bool:
+    """MOSS only: unwind aimdo's malloc graph when its forward raises.
+
+    ``comfy/ldm/moss_image/model.py`` opens the allocation graph with
+    ``malloc_graph_begin()`` and closes it with ``malloc_graph_end()`` on the normal
+    path. When anything inside the block loop raises, the close never runs, so the
+    Python side keeps a scope the C++ side has already dropped. The next
+    ``malloc_graph.iterate()`` then calls ``malloc_graph_pop`` on an empty stack,
+    ``comfy_aimdo`` returns 0 and raises ``RuntimeError: aimdo memory compile error``
+    — measured: a completed run keeps push/pop balanced (43/43), a run that leaves the
+    loop early keeps a stale ``['block']`` scope.
+
+    Other families open the graph through ``malloc_graph_scope()``, which already runs
+    ``cleanup_malloc_graph()`` on the exception path, so this wrapper is installed for
+    the MOSS-Image DiT and for nothing else.
+    """
+    global _MOSS_FORWARD_PROTECTED
+    if not _is_moss_image_model(diffusion_model):
+        return False
+    cls = type(diffusion_model)
+    orig_forward = cls.forward
+    if getattr(orig_forward, "_hswq_moss_malloc_guard", False):
+        _MOSS_FORWARD_PROTECTED = True
+        return True
+
+    def moss_guarded_forward(self, *args, **kwargs):
+        try:
+            return orig_forward(self, *args, **kwargs)
+        except BaseException:
+            try:
+                import comfy.model_prefetch as _mp
+
+                _mp.cleanup_malloc_graph()
+            except Exception:
+                logger.warning(
+                    "[HSWQ TorchCompile] MOSS malloc_graph cleanup after a failed "
+                    "forward did not complete", exc_info=True
+                )
+            raise
+
+    moss_guarded_forward._hswq_moss_malloc_guard = True  # type: ignore[attr-defined]
+    cls.forward = moss_guarded_forward
+    _MOSS_FORWARD_PROTECTED = True
+    logger.info(
+        "[HSWQ TorchCompile] MOSS-Image: aimdo malloc graph unwound on a failed forward"
+    )
+    return True
 
 
 def _collect_block_keys(diffusion_model) -> list[str]:
@@ -321,6 +373,7 @@ class HSWQTorchCompileModel:
 
         if patch_distorch_weight_cast:
             _patch_distorch_ops_for_compile()
+        _protect_moss_malloc_graph(diffusion_model)
 
         # Always compile per transformer block (former toggle default ON).
         compile_key_list = _collect_block_keys(diffusion_model)
