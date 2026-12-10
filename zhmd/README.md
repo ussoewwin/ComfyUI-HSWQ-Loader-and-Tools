@@ -468,8 +468,9 @@ ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面�
 
 #### 特性
 - **内置官方 8,398 字符 MOSS-Image 提示词工程 System Prompt**：完整内嵌涵盖 8 大视觉维度（主体、动作、空间、场景、构图、光影、色调、原文文字严格保留）及参考图像分析规则的官方提示词工程规范。
-- **Vision-Language Model (VLM) 视觉多模态集成（`vision_llm`）**：自动扫描 `ComfyUI/models/clip` 目录并在下拉菜单中列出可选模型（如 `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors`）。接入参考图像（`image`）时，由 VLM 深入理解画面内容并自主撰写精细化的重构提示词。
-- **Thinking 思考模型硬件闭合保护（`<think>\n\n</think>\n`）**：针对带思维链的思考模型（如 Qwen3-Thinking），Prompt 模板末尾自动注入已预闭合的空思考块，物理阻止冗长思考循环，强制模型在数秒内直接输出最终提示词。
+- **Vision-Language Model (VLM) 视觉多模态集成（`vision_llm`）**：自动扫描 `ComfyUI/models/clip` 目录并在下拉菜单中列出可选模型。已验证的选项为上述仓库中发布的 Thinking 与 Instruct ConvRot INT8 checkpoint。接入参考图像（`image`）时，由 VLM 深入理解画面内容并自主撰写精细化的重构提示词。
+- **同时支持 Thinking 与 Instruct 两种 checkpoint**：先使用已闭合的 `<think>` 回合，这是 Thinking checkpoint 立即作答、而不是在推理里反复循环所必需的。Instruct checkpoint 会把该回合当作正文，因此几乎不产生内容，节点随即改用普通 assistant 回合重试，并保留真正成文的那一份结果。两种模型无需手工选择，同一个节点即可处理。
+- **动作保证仅限公开的 checkpoint**：实测该行为的两个 checkpoint 发布在 [`ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8`](https://huggingface.co/ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8) —— `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors` 与 `Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors`。该仓库中的其他 checkpoint（纯文本 Qwen3 4B / 8B 变体与 FP16 文件）不是视觉语言模型，不在本节点的动作保证范围内。
 - **MTP（Multi-Token Prediction 多 Token 投机预测）加速**：支持 MTP 加速档位切换（`auto`, `off`, `2`, `3`, `4`, `5`）。
 - **双路输出**：同时输出直接供 KSampler / MOSS-Image DiT 使用的 `conditioning`，以及可在前端展示或传递给其他节点的完整提示词文本 `expanded_caption`（STRING）。
 
