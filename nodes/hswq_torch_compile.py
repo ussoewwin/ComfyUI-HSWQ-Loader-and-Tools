@@ -157,6 +157,57 @@ _CAST_STREAM_PATCHED = False
 
 
 _INT8_OPAQUE_PATCHED = False
+_PREFETCH_POP_OPAQUE_PATCHED = False
+
+
+def _patch_prefetch_queue_pop_for_compile() -> bool:
+    """Make ``comfy.model_prefetch.prefetch_queue_pop`` opaque to dynamo.
+
+    That function owns the CUDA stream for aimdo's allocation graph: it creates
+    ``torch.cuda.Stream``, calls ``malloc_graph.pause()`` / ``resume()``, and enters
+    ``malloc_graph.use_stream(capture_stream)``. dynamo traced into it and recompiled
+    on every call until it gave up::
+
+        W1210 23:22:15 torch._dynamo hit config.recompile_limit (64)
+          function: 'torch_dynamo_resume_in_prefetch_queue_pop_at_227'
+                    (comfy/model_prefetch.py)
+          last reason: 62/0: Cache line invalidated because L['___stack0'] got deallocated
+
+    Once the limit is hit dynamo falls back to eager for that frame, and the run died
+    with ``Windows fatal exception: code 0x80000003`` in
+    ``c10::cuda::warn_or_error_on_sync`` / ``StorageImpl::~StorageImpl``.
+
+    Marking it opaque is the shape PyTorch asks for with a custom kernel: dynamo stops
+    at the call, the prefetch and the allocation graph run eagerly, and everything
+    around them stays compiled. No arithmetic changes.
+    """
+    global _PREFETCH_POP_OPAQUE_PATCHED
+    if _PREFETCH_POP_OPAQUE_PATCHED:
+        return True
+
+    try:
+        import comfy.model_prefetch as _mp
+    except Exception as exc:
+        logger.warning("[HSWQ TorchCompile] comfy.model_prefetch unavailable: %s", exc)
+        return False
+
+    stock = getattr(_mp, "prefetch_queue_pop", None)
+    if stock is None:
+        return False
+    if getattr(stock, "_hswq_opaque_prefetch_pop", False):
+        _PREFETCH_POP_OPAQUE_PATCHED = True
+        return True
+
+    opaque = torch._dynamo.disable(stock)
+    opaque._hswq_opaque_prefetch_pop = True  # type: ignore[attr-defined]
+    opaque._hswq_stock_prefetch_pop = stock  # type: ignore[attr-defined]
+    _mp.prefetch_queue_pop = opaque
+    _PREFETCH_POP_OPAQUE_PATCHED = True
+    logger.info(
+        "[HSWQ TorchCompile] comfy.model_prefetch.prefetch_queue_pop is opaque to "
+        "dynamo (it owns the allocation graph's CUDA stream)"
+    )
+    return True
 
 
 def _patch_int8_linear_for_compile() -> bool:
@@ -485,6 +536,7 @@ class HSWQTorchCompileModel:
             _patch_distorch_ops_for_compile()
         _patch_cast_bias_weight_for_compile()
         _patch_int8_linear_for_compile()
+        _patch_prefetch_queue_pop_for_compile()
         _protect_moss_malloc_graph(diffusion_model)
 
         if compile_scope == "whole_model":
