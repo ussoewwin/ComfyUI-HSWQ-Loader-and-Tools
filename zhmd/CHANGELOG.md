@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.1
+
+- 修复：**HSWQ Torch Compile 节点的 torch.compile 在 MOSS-Image ConvRot INT8 包上不再产生精度偏差或原生崩溃** —— 编译路径上的两个缺陷。（1）dynamo 会追踪进 `comfy_kitchen.int8_linear` 与 `comfy.ops.linear_input_act`。融合的 situ + 在线旋转 INT8 GEMM 通过 `__dlpack__` 把 tensor 交给 nanobind 内核，无法在 FakeTensor 上运行，因此追踪要么以 `Cannot access data pointer` 报错收场，要么产生与 eager 不同的编译输出（在 Block 0 `ffn_down` 的 `situ` GEMM 上实测：`rel_l2=1.368`，两个入口改为 opaque 后为 `0.0`）。现在两者都对 dynamo 标记为 opaque：GEMM 以真实 tensor 走 eager，其余部分保持编译。（2）whole_model 编译会让第一个 block 运行在 comfy-aimdo 的分配记录区域内（`malloc_graph_begin` 加逐 block 的 `prefetch_queue_pop`），编译器自身的分配会进入记录图，进程在第一块 USDU tile 上原生崩溃（`Windows fatal exception: code 0x80000003`，位于 `StorageImpl::~StorageImpl` 经 `c10::cuda::warn_or_error_on_sync`）。节点现在仅在编译后的模型调用期间关闭 ComfyUI 的分配图（在 APPLY_MODEL wrapper 内翻转 `args.disable_comfy_compiler`，`finally` 中还原），记录区域不再看到编译器的分配，未编译的模型保持原配置不变。新增 `compile_scope` 控件（`per_block` / `whole_model`，追加在末尾以保持已保存 workflow 的控件顺序）选择 torch.compile 作用到哪些模块。在 Moody-Moss-Mix ConvRot INT8 包（inductor、max-autotune-no-cudagraphs、whole_model）的完整多 tile USDU 运行上实测：编译正常应用，全部 tile 完成，原生崩溃不再出现。
+- 查看 [发布说明 v3.8.1](v3.8.1.md)。
+
 ## Version 3.8.0
 
 - 修复：**MOSS-Image 提示词增强节点现在也能在 Instruct checkpoint 上扩展提示词，且 CLIP INT8 GEMM 会等待权重驻留** —— 同一路径上的两个缺陷。（1）节点此前始终前置已闭合的 `<think>` 回合。Thinking checkpoint 需要它才能立即作答，但 Instruct checkpoint 会把该回合当作正文：在 Instruct 包上实测，生成在 `user` 之后即结束（4 个 token，立刻输出结束 token），耗尽整个 `max_length` 预算并原样返回请求，因而没有产出任何提示词。节点现在先尝试已闭合回合，若结果不是真正成文的提示词，则改用普通 assistant 回合重试，并保留可用的一次；Thinking 路径保持不变。（2）`patches/clip_int8_gemm/arm.py` 直接读取 `self.weight`，没有经过 `CastBiasWeightContext`，因此仍卸载在主机上的权重会直接进入 `int8_linear`，而其中的 `weight.to(device=...)` 属于主机到设备的拷贝。在 CUDA graph 捕获期间该拷贝会被拒绝（`Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned`），导致文本生成直接失败。现在仅当权重已位于计算设备上时才使用 INT8 GEMM，否则走 stock 路径，让权重经由加载器的流搬入。在两个已公开的 checkpoint（Thinking 与 Instruct ConvRot INT8）上实测：增强节点返回完整提示词，残差 GEMM 完成且不再出现捕获错误。README 已写明两种模型、已验证的 checkpoint，以及图像解析必须使用视觉语言模型。
