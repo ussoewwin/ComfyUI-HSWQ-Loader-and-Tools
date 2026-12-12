@@ -133,7 +133,7 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 **Z Image / ZIT Hybrid ConvRot NVFP4** **仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型**。其他第三方 Hybrid ConvRot NVFP4 UNet 包不在支持范围内。
 
 - **通用 FP8 / INT8**：与库存 UNet 加载器思路相同（HSWQ FP8 E4M3、Scaled FP8，以及在被选择或自动检测到时使用原生 comfy_quant / `int8_tensorwise`）。这些模式不限于 HSWQ 专属权重。
-- **MOSS-Image HSWQ ConvRot INT8 与通用 ConvRot INT8**：MOSS-Image 包（`Moody-Moss-Mix_*_hswq_*_convrot_int8`）以及其他通用 ConvRot INT8 UNet 包均可通过本节点加载，且未新增任何 MOSS 专属代码 —— 它们带有相同的 comfy_quant / `int8_tensorwise` 标记，走 stock INT8 加载路径（`int8_tensorwise`，或 **`default`** 自动检测）。
+- **Moss-Image HSWQ ConvRot INT8 与通用 ConvRot INT8**：Moss-Image 包（`Moody-Moss-Mix_*_hswq_*_convrot_int8`）以及其他通用 ConvRot INT8 UNet 包均可通过本节点加载，且未新增任何 Moss 专属代码 —— 它们带有相同的 comfy_quant / `int8_tensorwise` 标记，走 stock INT8 加载路径（`int8_tensorwise`，或 **`default`** 自动检测）。
 - **Hybrid ConvRot NVFP4（Z Image / ZIT）**：将 `weight_dtype` 设为 **`Z Image ConvRot NVFP4`**，或在 UNet safetensors 带有 comfy_quant / HSWQ `nvfp4` 标记时保持 **`default`**。走本扩展 `nodes/nvfp4/` 下的 UNet NVFP4 栈，并使用与 `hswq/benchmark` 一致的 **Comfy parity** 路径（stock MixedPrecision GEMM + online act rotate；保留 ConvRot Linear LoRA bake）。**不要**在此期望 Tensor Core 产品路径——Z Image Hybrid ConvRot NVFP4 在本 UNet 加载器上走 **Comfy parity** 路径。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
 - **Flux1 Hybrid ConvRot W4A8**：将 `weight_dtype` 设为 **`Flux1 ConvRot W4A8`**，或对 Flux1 Hybrid ConvRot W4A8 包（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层，例如 `F1D_*_hswq_*_convrot_w4a8`）保持 **`default`**。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。残差执行以 `EVIDENCE` 行输出（`terms_set`、`residual_layers`、`residual_hits`）。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。**
 - **Qwen Image Hybrid ConvRot W4A8**：将 `weight_dtype` 设为 **`QwenImage ConvRot W4A8`**，或保持 **`default`** —— Qwen Image 包由其 `asym_w4a8_int8` 标记识别。打包布局与残差机制与 Flux1 相同：单个文件内并排两种量化层级（`asym_w4a8_int8` 层 + `int8_tensorwise` 保护层），打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 **factorised residual 加在 stock GEMM 之后**。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重（`img_in` / `txt_in` / 时间嵌入层）不在打包范围内，因此加载器只对 `img_in.weight` 做形状校验（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）；若某个包把该键也打包了，则明确报错停止。**仅支持由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型。** Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离：独立权重类型名、独立模块标签、无共享状态。
@@ -465,21 +465,21 @@ ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面�
 <img src="../png/prompt_enhancer.png" alt="HSWQ Moss-Image Prompt Enhancer" width="600">
 
 #### 概述
-专为 MOSS-Image 模型打造的提示词增强与文本编码一体化节点。作为标准 `CLIP Text Encode (Prompt)` 节点的直接无缝替代方案：可通过 Vision LLM（从 `models/clip` 下拉选择的多模态大模型，如 Qwen3-VL）或直连的文本编码器内置 LLM（以 `type="moss_image"` 加载的 Qwen3.5-9B），将简短提示词或参考图像扩展为结构完整、细节丰富的专业英文提示词，随后自动编码为 MOSS-Image 所需的 `conditioning`。
+专为 Moss-Image 模型打造的提示词增强与文本编码一体化节点。作为标准 `CLIP Text Encode (Prompt)` 节点的直接无缝替代方案：可通过 Vision LLM（从 `models/clip` 下拉选择的多模态大模型，如 Qwen3-VL）或直连的文本编码器内置 LLM（以 `type="moss_image"` 加载的 Qwen3.5-9B），将简短提示词或参考图像扩展为结构完整、细节丰富的专业英文提示词，随后自动编码为 Moss-Image 所需的 `conditioning`。
 
 #### 特性
-- **内置官方 8,398 字符 MOSS-Image 提示词工程 System Prompt**：完整内嵌涵盖 8 大视觉维度（主体、动作、空间、场景、构图、光影、色调、原文文字严格保留）及参考图像分析规则的官方提示词工程规范。
+- **内置官方 8,398 字符 Moss-Image 提示词工程 System Prompt**：完整内嵌涵盖 8 大视觉维度（主体、动作、空间、场景、构图、光影、色调、原文文字严格保留）及参考图像分析规则的官方提示词工程规范。
 - **Vision-Language Model (VLM) 视觉多模态集成（`vision_llm`）**：自动扫描 `ComfyUI/models/clip` 目录并在下拉菜单中列出可选模型。已验证的选项为上述仓库中发布的 Thinking 与 Instruct ConvRot INT8 checkpoint。接入参考图像（`image`）时，由 VLM 深入理解画面内容并自主撰写精细化的重构提示词。
 - **同时支持 Thinking 与 Instruct 两种 checkpoint**：先使用已闭合的 `<think>` 回合，这是 Thinking checkpoint 立即作答、而不是在推理里反复循环所必需的。Instruct checkpoint 会把该回合当作正文，因此几乎不产生内容，节点随即改用普通 assistant 回合重试，并保留真正成文的那一份结果。两种模型无需手工选择，同一个节点即可处理。
 - **动作保证仅限公开的 checkpoint**：实测该行为的两个 checkpoint 发布在 [`ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8`](https://huggingface.co/ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8) —— `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors` 与 `Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors`。该仓库中的其他 checkpoint（纯文本 Qwen3 4B / 8B 变体与 FP16 文件）不是视觉语言模型，不在本节点的动作保证范围内。**需要解析图像时必须使用视觉语言（VL）模型**：提供 `image` 时，只有 VLM（`vision_llm`，或具备视觉能力的 `clip`）能够读取它；纯文本 checkpoint 没有可读取画面的通路，因此当连接的文本编码器是纯文本模型时，请将 `vision_llm` 保持为 `none` 并不传入图像。
 - **MTP（Multi-Token Prediction 多 Token 投机预测）加速**：支持 MTP 加速档位切换（`auto`, `off`, `2`, `3`, `4`, `5`）。
-- **双路输出**：同时输出直接供 KSampler / MOSS-Image DiT 使用的 `conditioning`，以及可在前端展示或传递给其他节点的完整提示词文本 `expanded_caption`（STRING）。
+- **双路输出**：同时输出直接供 KSampler / Moss-Image DiT 使用的 `conditioning`，以及可在前端展示或传递给其他节点的完整提示词文本 `expanded_caption`（STRING）。
 
 #### 使用说明
 - **输入**：`clip`（CLIP，通过 CLIPLoader 以 `type="moss_image"` 加载的 Qwen3.5-9B）、`prompt`（STRING）、`seed`、`temperature`（默认 0.7）、`top_k`（64）、`top_p`（0.95）、`min_p`（0.05）、`repetition_penalty`（1.0）、`max_length`（4096）、`mtp`（`auto`）、`vision_llm`（`models/clip` 下拉菜单或 `none`）；可选 `image`（IMAGE）
 - **输出**：`conditioning`（CONDITIONING）、`expanded_caption`（STRING）
 - **分类**：`conditioning/moss_image`
-- **示例工作流**：[`example_workflows/moss t2i.json`](../example_workflows/moss%20t2i.json) 把本节点接入完整的 MOSS-Image 文生图流程 —— `expanded_caption` 连接到 `CLIPTextEncode`，`conditioning` 直接送入 `HSWQ Sampler`。
+- **示例工作流**：[`example_workflows/moss t2i.json`](../example_workflows/moss%20t2i.json) 把本节点接入完整的 Moss-Image 文生图流程 —— `expanded_caption` 连接到 `CLIPTextEncode`，`conditioning` 直接送入 `HSWQ Sampler`。
 
 ## 更新日志
 
