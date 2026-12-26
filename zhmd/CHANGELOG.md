@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.2
+
+- 新增：**Moss-Image Prompt Enhancer 的 OpenCode Go 云端 LLM 后端** —— 新增 `llm_backend` 控件选择描述生成器：`local_clip`（默认，原有本地通路保持不变）或 `opencode_cloud`，后者调用 OpenAI 兼容的 OpenCode Go API（`/chat/completions`）。API key 在节点内输入（`opencode_api_key`），模型 ID 在 `opencode_model`（默认 `deepseek-v4.1-flash`），端点地址在 `opencode_base_url`（默认 `https://opencode.ai/zen/go/v1`）；OpenCode Go 会拒绝缺少该请求头的请求，因此 `x-opencode-session` 由节点自动附加。请求发送内置 system prompt、temperature / top_p / max_tokens，以及可选的 `image`（data URI）；返回的描述仍由连接的 `moss_image` clip 编码。在实时 API 上实测：`deepseek-v4.1-flash` 支持文本与图像输入，`beam-contributor`（免费）仅支持文本，图像输入返回 HTTP 400。节点还会输出所用 LLM 的日志（`LLM used: source=opencode_cloud / local_vision_llm / local_clip / none`，含模型名、字符数与耗时）。
+- 查看 [发布说明 v3.8.2](v3.8.2.md)。
+
 ## Version 3.8.1
 
 - 修复：**HSWQ Torch Compile 节点的 torch.compile 在 MOSS-Image ConvRot INT8 包上不再产生精度偏差或原生崩溃** —— 编译路径上的两个缺陷。（1）dynamo 会追踪进 `comfy_kitchen.int8_linear` 与 `comfy.ops.linear_input_act`。融合的 situ + 在线旋转 INT8 GEMM 通过 `__dlpack__` 把 tensor 交给 nanobind 内核，无法在 FakeTensor 上运行，因此追踪要么以 `Cannot access data pointer` 报错收场，要么产生与 eager 不同的编译输出（在 Block 0 `ffn_down` 的 `situ` GEMM 上实测：`rel_l2=1.368`，两个入口改为 opaque 后为 `0.0`）。现在两者都对 dynamo 标记为 opaque：GEMM 以真实 tensor 走 eager，其余部分保持编译。（2）whole_model 编译会让第一个 block 运行在 comfy-aimdo 的分配记录区域内（`malloc_graph_begin` 加逐 block 的 `prefetch_queue_pop`），编译器自身的分配会进入记录图，进程在第一块 USDU tile 上原生崩溃（`Windows fatal exception: code 0x80000003`，位于 `StorageImpl::~StorageImpl` 经 `c10::cuda::warn_or_error_on_sync`）。节点现在仅在编译后的模型调用期间关闭 ComfyUI 的分配图（在 APPLY_MODEL wrapper 内翻转 `args.disable_comfy_compiler`，`finally` 中还原），记录区域不再看到编译器的分配，未编译的模型保持原配置不变。新增 `compile_scope` 控件（`per_block` / `whole_model`，追加在末尾以保持已保存 workflow 的控件顺序）选择 torch.compile 作用到哪些模块。在 Moody-Moss-Mix ConvRot INT8 包（inductor、max-autotune-no-cudagraphs、whole_model）的完整多 tile USDU 运行上实测：编译正常应用，全部 tile 完成，原生崩溃不再出现。
