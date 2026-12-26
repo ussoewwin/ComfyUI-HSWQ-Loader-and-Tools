@@ -26,6 +26,7 @@ import base64
 import io
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -193,6 +194,8 @@ def _generate_caption_opencode(prompt_text, *, image=None, api_key, model,
     - image input works via {"type":"image_url","image_url":{"url": data_uri}} on
       vision-capable models (deepseek-v4.1-flash measured OK); text-only models
       answer 400 invalid_request_error (beam-contributor measured).
+
+    Returns (caption, model reported by the API response).
     """
     headers = {
         "Content-Type": "application/json",
@@ -235,7 +238,8 @@ def _generate_caption_opencode(prompt_text, *, image=None, api_key, model,
     message = (data.get("choices") or [{}])[0].get("message", {}) or {}
     content = message.get("content") or ""
     expanded, _reasoning = _partition_thinking(content.strip(), None, None, prompt_text)
-    return (expanded or "").strip()
+    api_model = data.get("model") or ""
+    return (expanded or "").strip(), api_model
 
 
 class HSWQMossImagePromptEnhancer:
@@ -296,6 +300,7 @@ class HSWQMossImagePromptEnhancer:
         prompt = prompt or ""
         if not prompt.strip() and image is None:
             # Standard CLIPTextEncode behaviour: encode empty text as-is.
+            logger.info("[HSWQMossImagePromptEnhancer] LLM used: source=none (empty prompt, no expansion)")
             tokens = clip.tokenize(prompt)
             return {"ui": {"text": [prompt]}, "result": (clip.encode_from_tokens_scheduled(tokens), prompt)}
 
@@ -306,8 +311,9 @@ class HSWQMossImagePromptEnhancer:
                     "[HSWQMossImagePromptEnhancer] llm_backend='opencode_cloud' requires the OpenCode API key in the 'opencode_api_key' field."
                 )
             caption = prompt
+            t0 = time.perf_counter()
             try:
-                expanded = _generate_caption_opencode(
+                expanded, api_model = _generate_caption_opencode(
                     prompt,
                     image=image,
                     api_key=opencode_api_key,
@@ -319,9 +325,19 @@ class HSWQMossImagePromptEnhancer:
                 )
                 if expanded:
                     caption = expanded
+                logger.info(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=opencode_cloud model=%s api_model=%s base_url=%s image=%s expanded=%s chars=%d elapsed=%.2fs",
+                    opencode_model.strip(), api_model, opencode_base_url.strip(),
+                    "yes" if image is not None else "no", "yes" if expanded else "no",
+                    len(caption), time.perf_counter() - t0,
+                )
             except Exception as e:
                 logger.exception(
                     f"[HSWQMossImagePromptEnhancer] OpenCode Go ({opencode_model}) generation failed: {e}"
+                )
+                logger.warning(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=none (opencode_cloud model=%s failed after %.2fs; original prompt used)",
+                    opencode_model.strip(), time.perf_counter() - t0,
                 )
                 caption = prompt
             print(f"\n[HSWQMossImagePromptEnhancer] Final Prompt:\n{caption}\n")
@@ -333,6 +349,7 @@ class HSWQMossImagePromptEnhancer:
         caption = prompt
         # 1. Vision LLMが指定されている場合、Vision LLMで画像認識・プロンプト生成
         if vision_llm and vision_llm != "none":
+            t0 = time.perf_counter()
             try:
                 vision_clip = _get_vision_clip(vision_llm)
                 gen_prompt = prompt if prompt.strip() else "Describe this image in detailed visual English suitable for an image generation prompt."
@@ -352,13 +369,23 @@ class HSWQMossImagePromptEnhancer:
                 )
                 if expanded:
                     caption = expanded
+                logger.info(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=local_vision_llm vision_llm=%s image=%s expanded=%s chars=%d elapsed=%.2fs",
+                    vision_llm, "yes" if image is not None else "no", "yes" if expanded else "no",
+                    len(caption), time.perf_counter() - t0,
+                )
             except Exception as e:
                 logger.exception(
                     f"[HSWQMossImagePromptEnhancer] Vision LLM ({vision_llm}) generation failed: {e}"
                 )
+                logger.warning(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=none (local_vision_llm vision_llm=%s failed after %.2fs; original prompt used)",
+                    vision_llm, time.perf_counter() - t0,
+                )
                 caption = prompt
         elif prompt.strip():
             # 2. Vision LLMが'none'の場合は、従来のMOSS-Image Qwen3.5-9Bでテキスト拡張
+            t0 = time.perf_counter()
             try:
                 expanded = _generate_caption(
                     clip,
@@ -375,9 +402,19 @@ class HSWQMossImagePromptEnhancer:
                 )
                 if expanded:
                     caption = expanded
+                logger.info(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=local_clip clip_class=%s clip_name=%s image=%s expanded=%s chars=%d elapsed=%.2fs",
+                    type(clip.cond_stage_model).__name__, getattr(clip.cond_stage_model, "clip_name", ""),
+                    "yes" if image is not None else "no", "yes" if expanded else "no",
+                    len(caption), time.perf_counter() - t0,
+                )
             except Exception as e:
                 logger.exception(
                     f"[HSWQMossImagePromptEnhancer] MOSS-Image CLIP generation failed: {e}"
+                )
+                logger.warning(
+                    "[HSWQMossImagePromptEnhancer] LLM used: source=none (local_clip failed after %.2fs; original prompt used)",
+                    time.perf_counter() - t0,
                 )
                 caption = prompt
 
