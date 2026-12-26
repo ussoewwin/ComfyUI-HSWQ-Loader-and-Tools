@@ -466,18 +466,19 @@ ComfyUI 节点，用 PyTorch `torch.compile` 包装已加载的 **MODEL**，面�
 <img src="../png/prompt_enhancer.png" alt="HSWQ Moss-Image Prompt Enhancer" width="600">
 
 #### 概述
-专为 Moss-Image 模型打造的提示词增强与文本编码一体化节点。作为标准 `CLIP Text Encode (Prompt)` 节点的直接无缝替代方案：可通过 Vision LLM（从 `models/clip` 下拉选择的多模态大模型，如 Qwen3-VL）或直连的文本编码器内置 LLM（以 `type="moss_image"` 加载的 Qwen3.5-9B），将简短提示词或参考图像扩展为结构完整、细节丰富的专业英文提示词，随后自动编码为 Moss-Image 所需的 `conditioning`。
+专为 Moss-Image 模型打造的提示词增强与文本编码一体化节点。作为标准 `CLIP Text Encode (Prompt)` 节点的直接无缝替代方案：可通过 Vision LLM（从 `models/clip` 下拉选择的多模态大模型，如 Qwen3-VL）、直连的文本编码器内置 LLM（以 `type="moss_image"` 加载的 Qwen3.5-9B），或可选的 OpenCode Go API 云端模型（`llm_backend=opencode_cloud`），将简短提示词或参考图像扩展为结构完整、细节丰富的专业英文提示词，随后自动编码为 Moss-Image 所需的 `conditioning`。
 
 #### 特性
 - **内置官方 8,398 字符 Moss-Image 提示词工程 System Prompt**：完整内嵌涵盖 8 大视觉维度（主体、动作、空间、场景、构图、光影、色调、原文文字严格保留）及参考图像分析规则的官方提示词工程规范。
 - **Vision-Language Model (VLM) 视觉多模态集成（`vision_llm`）**：自动扫描 `ComfyUI/models/clip` 目录并在下拉菜单中列出可选模型。已验证的选项为上述仓库中发布的 Thinking 与 Instruct ConvRot INT8 checkpoint。接入参考图像（`image`）时，由 VLM 深入理解画面内容并自主撰写精细化的重构提示词。
 - **同时支持 Thinking 与 Instruct 两种 checkpoint**：先使用已闭合的 `<think>` 回合，这是 Thinking checkpoint 立即作答、而不是在推理里反复循环所必需的。Instruct checkpoint 会把该回合当作正文，因此几乎不产生内容，节点随即改用普通 assistant 回合重试，并保留真正成文的那一份结果。两种模型无需手工选择，同一个节点即可处理。
 - **动作保证仅限公开的 checkpoint**：实测该行为的两个 checkpoint 发布在 [`ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8`](https://huggingface.co/ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8) —— `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors` 与 `Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors`。该仓库中的其他 checkpoint（纯文本 Qwen3 4B / 8B 变体与 FP16 文件）不是视觉语言模型，不在本节点的动作保证范围内。**需要解析图像时必须使用视觉语言（VL）模型**：提供 `image` 时，只有 VLM（`vision_llm`，或具备视觉能力的 `clip`）能够读取它；纯文本 checkpoint 没有可读取画面的通路，因此当连接的文本编码器是纯文本模型时，请将 `vision_llm` 保持为 `none` 并不传入图像。
+- **可选云端 LLM 后端（`llm_backend`）**：将 `llm_backend` 设为 `opencode_cloud`，即可通过 OpenAI 兼容的 OpenCode Go API 由云端模型撰写描述，而不使用本地 LLM。API 密钥直接在节点内输入（`opencode_api_key`），模型 ID 在 `opencode_model`（默认 `deepseek-v4.1-flash`；可填写 OpenCode Go 注册的任意模型 ID），端点地址在 `opencode_base_url`（默认 `https://opencode.ai/zen/go/v1`）。默认的 `local_clip` 保持上述本地通路原样不变。传入 `image` 时以 data URI 发给云端模型，因此所选模型须支持图像输入。最终描述仍由连接的 `moss_image` clip 编码，`moss_image` clip 的检查与本地通路相同。
 - **MTP（Multi-Token Prediction 多 Token 投机预测）加速**：支持 MTP 加速档位切换（`auto`, `off`, `2`, `3`, `4`, `5`）。
 - **双路输出**：同时输出直接供 KSampler / Moss-Image DiT 使用的 `conditioning`，以及可在前端展示或传递给其他节点的完整提示词文本 `expanded_caption`（STRING）。
 
 #### 使用说明
-- **输入**：`clip`（CLIP，通过 CLIPLoader 以 `type="moss_image"` 加载的 Qwen3.5-9B）、`prompt`（STRING）、`seed`、`temperature`（默认 0.7）、`top_k`（64）、`top_p`（0.95）、`min_p`（0.05）、`repetition_penalty`（1.0）、`max_length`（4096）、`mtp`（`auto`）、`vision_llm`（`models/clip` 下拉菜单或 `none`）；可选 `image`（IMAGE）
+- **输入**：`clip`（CLIP，通过 CLIPLoader 以 `type="moss_image"` 加载的 Qwen3.5-9B）、`prompt`（STRING）、`seed`、`temperature`（默认 0.7）、`top_k`（64）、`top_p`（0.95）、`min_p`（0.05）、`repetition_penalty`（1.0）、`max_length`（4096）、`mtp`（`auto`）、`vision_llm`（`models/clip` 下拉菜单或 `none`）、`llm_backend`（`local_clip` 或 `opencode_cloud`，默认 `local_clip`）、`opencode_api_key`（STRING，OpenCode Go API key，`opencode_cloud` 时必填）、`opencode_model`（STRING，默认 `deepseek-v4.1-flash`）、`opencode_base_url`（STRING，默认 `https://opencode.ai/zen/go/v1`）；可选 `image`（IMAGE）
 - **输出**：`conditioning`（CONDITIONING）、`expanded_caption`（STRING）
 - **分类**：`conditioning/moss_image`
 - **示例工作流**：[`example_workflows/moss t2i.json`](../example_workflows/moss%20t2i.json) 把本节点接入完整的 Moss-Image 文生图流程 —— `expanded_caption` 连接到 `CLIPTextEncode`，`conditioning` 直接送入 `HSWQ Sampler`。
