@@ -1094,11 +1094,10 @@ class _Sd15CudaGraphExecutor:
     synchronising calls); relaxed tolerates them and the graph captures cleanly
     at every tested resolution (latent 64 / 80 / 96 / 128). Verified 512-1024.
 
-    Scope: capture is attempted only for latent sides up to _MAX_CAPTURE_LATENT_SIDE
-    (covers up to 1024x1024, the practical SD1.5 max). Anything larger runs eager.
+    Scope: capture is keyed on the full input signature (including the latent
+    shape), so any latent shape gets its own graph; no size limit.
     """
 
-    _MAX_CAPTURE_LATENT_SIDE = 128  # covers up to 1024x1024; larger runs eager
     _log_prefix = "[HSWQ INT8][SD1.5 graph]"
     _dead_graphs = []  # failed captures: hold refs so GC never frees their pool mid-sampling
     def __init__(self, base_model):
@@ -1310,15 +1309,6 @@ class _Sd15CudaGraphExecutor:
     def _call(self, x, t, **c):
         import torch
 
-        # Size boundary (capability limit, not a fallback): latents beyond the
-        # SD1.5 capture range cannot be graphed. Owner rule: no silent escape -
-        # fail fast so the boundary is explicit.
-        if max(int(x.shape[-1]), int(x.shape[-2])) > self._MAX_CAPTURE_LATENT_SIDE:
-            raise RuntimeError(
-                f"{self._log_prefix} latent {tuple(x.shape[-2:])} exceeds the "
-                f"capture range ({self._MAX_CAPTURE_LATENT_SIDE}); enable a "
-                "smaller resolution for graph replays"
-            )
         if self._graphs:
             cur_sig = self._weights_fingerprint()
             if cur_sig != self._weights_sig:
