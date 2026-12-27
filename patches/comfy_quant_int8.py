@@ -3779,6 +3779,70 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None)
         set_current_device(original_device)
 
 
+def _is_pure_int8_tensorwise_controlnet(ckpt_path) -> bool:
+    """True only for ldm UNet ControlNet safetensors whose _quantization_metadata
+    layers are all int8_tensorwise. Non-quantized ControlNets and other formats
+    (FLUX, Qwen, NVFP4, fp8, etc.) return False."""
+    try:
+        path_str = str(ckpt_path)
+        if not path_str.lower().endswith('.safetensors') or not os.path.isfile(path_str):
+            return False
+        import struct as _struct
+        with open(path_str, 'rb') as _f:
+            raw_len = _f.read(8)
+            if len(raw_len) != 8:
+                return False
+            (hdr_len,) = _struct.unpack('<Q', raw_len)
+            if hdr_len <= 0 or hdr_len > 64 * 1024 * 1024:
+                return False
+            hdr = json.loads(_f.read(hdr_len).decode('utf-8'))
+        if 'input_blocks.0.0.weight' not in hdr or 'zero_convs.0.0.weight' not in hdr:
+            return False
+        meta = hdr.get('__metadata__') or {}
+        qm_raw = meta.get('_quantization_metadata')
+        if not qm_raw:
+            return False
+        qm = json.loads(qm_raw) if isinstance(qm_raw, str) else qm_raw
+        layers = (qm or {}).get('layers') or {}
+        if not layers:
+            return False
+        return all(isinstance(v, dict) and v.get('format') == 'int8_tensorwise' for v in layers.values())
+    except Exception:
+        return False
+
+
+def install_int8_controlnet_dispatch() -> bool:
+    """Route pure int8_tensorwise ControlNet safetensors to a dedicated loader
+    using native mixed_precision_ops so stock ControlNetLoader decodes int8
+    weights instead of casting raw int8 (±127) to float16. All other ControlNet
+    files are delegated to the original load_controlnet unchanged."""
+    import comfy.controlnet as _cc
+    _orig_lcn = getattr(_cc, 'load_controlnet', None)
+    if _orig_lcn is None:
+        return False
+    if getattr(_orig_lcn, '_hswq_int8_controlnet_dispatch', False):
+        return True
+
+    def _load_int8_tensorwise_controlnet(ckpt_path, model=None, model_options={}):
+        import comfy.utils as _cu
+        import comfy.ops as _ops
+        loaded = _cu.load_torch_file(ckpt_path, safe_load=True, return_metadata=True)
+        sd, meta = loaded if isinstance(loaded, tuple) else (loaded, None)
+        sd, meta = _cu.convert_old_quants(sd, '', metadata=meta)
+        mo = dict(model_options or {})
+        mo['custom_operations'] = _ops.mixed_precision_ops({}, mo.get('dtype') or torch.float16)
+        return _cc.load_controlnet_state_dict(sd, model=model, model_options=mo)
+
+    def load_controlnet_quant_dispatch(ckpt_path, model=None, model_options={}):
+        if not _is_pure_int8_tensorwise_controlnet(ckpt_path):
+            return _orig_lcn(ckpt_path, model=model, model_options=model_options)
+        return _load_int8_tensorwise_controlnet(ckpt_path, model=model, model_options=model_options)
+
+    load_controlnet_quant_dispatch._hswq_int8_controlnet_dispatch = True
+    load_controlnet_quant_dispatch._hswq_orig = _orig_lcn
+    _cc.load_controlnet = load_controlnet_quant_dispatch
+    return True
+
 def install_int8_option_dispatch(node_class_mappings) -> bool:
     if not isinstance(node_class_mappings, dict):
         return False

@@ -731,12 +731,14 @@ except (ImportError, ModuleNotFoundError) as e:
 try:
     from .patches.comfy_quant_int8 import (
         install_int8_option_dispatch,
+        install_int8_controlnet_dispatch,
         _patch_comfy_kitchen_rms_rope_fallback,
         _patch_comfy_kitchen_int8_gemm_fallback,
     )
     _patch_comfy_kitchen_rms_rope_fallback()
     _patch_comfy_kitchen_int8_gemm_fallback()
     install_int8_option_dispatch(NODE_CLASS_MAPPINGS)
+    install_int8_controlnet_dispatch()
 except Exception as e:
     logger.exception("[HSWQ INT8] install_int8_option_dispatch: %s", e)
 
