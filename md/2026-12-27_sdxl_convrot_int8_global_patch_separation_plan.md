@@ -55,15 +55,22 @@ The items below were verified by reading the actual source files and the safeten
 ## 1. Goal and Scope
 
 ### Goal
-Keep every SDXL ConvRot INT8 capability working while removing every global overwrite triggered by loading SDXL:
-- Keep (SDXL-specific custom paths that ComfyUI core lacks; the 2 only such paths): SDXL embedded CLIP INT8 execution (133 layers) and SDXL UNet INT8 Conv2d layers (4D, 7 layers).
-- Keep (SDXL runtime / LoRA features, NOT custom INT8 decoding paths; keep them per-instance, never as global patches): SDXL CUDA Graph executor (`nodes/sdxl_convrot_int8/sdxl_convrot_fast.py`), pooled-rotate fast path, and low-rank LoRA residuals on quantized weights.
-- Leave to ComfyUI core: plain ConvRot INT8 Linear computation (Linear only, 4D Conv2d = 0) via stock `mixed_precision_ops` and `comfy_kitchen`.
-- Do not change: SD1.5 (`nodes/sd1.5 int8/` — 1 byte unchanged), the hybrid special formats (Z-Image hybrid ConvRot NVFP4, Qwen hybrid ConvRot W4A8, Flux1 W4A8 — out of scope and untouched), reverse-hybrid protection sets.
+- Primary rule (Owner's direction): ConvRot INT8 itself runs on ComfyUI core. Keep only what core genuinely cannot do, and remove the remaining custom/global code.
+- Scope out new custom compute kernels and custom `Linear` forwards: this revision **withdraws** the previously proposed `sdxl_clip_ops.py` custom `Linear.forward_comfy_cast_weights` override and does **not** preserve INT8 GEMM patches by wrapping global `ops.Linear` methods.
+- Leave to ComfyUI core:
+  - SDXL UNet Linear INT8 layers (583 layers, `int8_tensorwise` + `convrot:true`): loaded and executed by stock `mixed_precision_ops`.
+  - SDXL embedded CLIP INT8 layers: loaded and executed by **stock** `mixed_precision_ops` selected via `sd1_clip.py` (`quantization_metadata`), once the loader supplies it and fixes CLIP-G key names locally (S-1).
+- Keep (only what stock ComfyUI cannot do for SDXL):
+  - UNet 4D Conv2d INT8 layers (7 layers in `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors`): stock `MixedPrecisionOps` has no quantized `Conv2d` (`ops.py` L689 / L942), so a **local** `Conv2d` is injected only into the `custom_operations` class passed for this load (S-3). Never touch global `comfy.ops.mixed_precision_ops`.
+  - The minimal loader plumbing for embedded CLIP: non-`None` `te_model_options["quantization_metadata"]` plus a **local dict key rename** for CLIP-G's 63 `.comfy_quant` / `.weight_scale` entries (S-1). No `te_model_options["custom_operations"]` and no custom `Linear` class are needed.
+- Side features (SDXL CUDA Graph executor, pooled-rotate, low-rank LoRA residuals): **not** INT8 decoding paths.
+  - Global monkey-patches used to achieve them (`LowVramPatch` patch, `ModelPatcherDynamic.load` patch, `mm.load_models_gpu` patch, `comfy_kitchen` handler wrappers, log wrappers) are removed from the SDXL path and must not be installed by SDXL loading.
+  - Instance-scoped features may only remain if they write zero global symbols and are verified not to change non-SDXL models (see S-4 / Gate A); pooled-rotate, which depends on overriding `Linear` execution, is dropped in favor of stock ops.
 
-### Why SDXL is special (baseline facts)
-- Core `comfy/sd.py` L2500-2528 does not turn `.comfy_quant` into CLIP `quantization_metadata` (it converts only `scaled_fp8`). Even with `quantization_metadata`, `comfy/sd1_clip.py` L112-115 calls `mixed_precision_ops(quant_config, dtype, full_precision_mm=True)`, which disables INT8 GEMM (measured earlier in `patches/clip_int8_gemm/arm.py` docstring: stock path `int8_linear` calls = 0; enabled path = 2409 calls on ViT-L/14 batch 1, 17.6 ms vs 11.9 ms FP16 and 23.3 ms stock).
-- Core `MixedPrecisionOps` in `comfy/ops.py` has `Linear` (L1585), `MoEExperts` (L1737) and `Embedding` (L1893), but **no `Conv2d`** (`class Conv2d` exists on `manual_cast` at L689 and `disable_weight_init` at L942). Thus UNet Conv2d INT8 injection must remain as an SDXL-scoped custom operation.
+### Why SDXL needs only minimal local handling (verified facts)
+- UNet Linear (583 quantized layers): handled by stock `mixed_precision_ops.Linear` (dequant+unrotate + FP `F.linear` per §0.1 item 1).
+- Embedded CLIP (CLIP-L 70 + CLIP-G 63 = 133 layers, **not** 133 in CLIP-G alone): stock `mixed_precision_ops` works once `te_model_options["quantization_metadata"]` is supplied and CLIP-G's 63 key names are aligned locally (§0.1 item 2).
+- UNet 4D Conv2d INT8 (7 layers): genuinely unsupported by stock `MixedPrecisionOps` (`ops.py` L689/L942); keep locally via `custom_operations` only (S-3).
 
 ### Measured boundary of the four special families (safetensors headers + live MCP)
 
@@ -120,161 +127,135 @@ Boundary conclusion (measured): SDXL HSWQ special = embedded CLIP INT8 (133 laye
 
 ## 2. Target Design
 
-### S-1: CLIP-only `custom_operations` (new file)
+### S-1: Embedded CLIP — stock `mixed_precision_ops` via `te_model_options["quantization_metadata"]` (no new ops file, no custom Linear)
 
-New file `nodes/sdxl_convrot_int8/sdxl_clip_ops.py` (SDXL-only; loaded via spec-from-path without `sys.modules` registration, same pattern as `_load_sdxl_clip_quant`).
+**Withdrawn from the previous revision**: do **not** create `nodes/sdxl_convrot_int8/sdxl_clip_ops.py`, do **not** write a custom `Linear.forward_comfy_cast_weights`, do **not** keep `patches/clip_int8_gemm/arm.py`. Stock `mixed_precision_ops` (chosen via `quantization_metadata`) already loads `.comfy_quant` and un-rotates weights on dequantize (`int8.py` L194-197).
 
-Exports:
-- `build_sdxl_clip_operations(core_mp, compute_dtype, ck_int8_linear) -> class`
-  - Calls `ops_cls = core_mp(quant_config={}, compute_dtype=compute_dtype, full_precision_mm=False, disabled=set())`. `core_mp` is the unwrapped core `comfy.ops.mixed_precision_ops` passed in by the caller. Because `mixed_precision_ops` returns a fresh class per call (`comfy/ops.py` L1578-1585), mutating `ops_cls.Linear` touches nothing shared.
-  - Patches only `ops_cls.Linear.forward_comfy_cast_weights` (same logic as `arm.py` L156-180):
-    - If `isinstance(w, QuantizedTensor)` and `getattr(w, "_layout_cls", None) == "TensorWiseINT8Layout"`:
-      - If `w.device != input.device`, defer to the original `_orig_fccw(self, input, compute_dtype, want_requant, weight_only_quant)` (keeps offload/cast stream handling intact).
-      - Otherwise `qdata, scale = TensorWiseINT8Layout.get_plain_tensors(w)`, move `bias` to `input.device`/`input.dtype`, call `ck_int8_linear(input, qdata, scale, bias, input.dtype, convrot=getattr(w._params, "convrot", False), convrot_groupsize=getattr(w._params, "convrot_groupsize", 256))`, and increment a module-local counter `_STATS["int8_linear_calls"]`.
-    - Else: delegate to `_orig_fccw`.
-  - `ck_int8_linear` is passed in as an argument (the unwrapped `int8_linear`) — **never** monkey-patching `ck.int8_linear` for statistics.
-  - `int8_gemm_stats()` / `reset_int8_gemm_stats()` return/reset only this module-local counter.
-  - `complete_clip_text_projection(clip)` = the existing `_complete_sdxl_clip_optional_params` logic (`nodes/sdxl_convrot_int8/sdxl_clip_quant.py` L187-220), applied directly to the returned `clip` object by the SDXL loader (no `load_clip` global wrapper).
+In the SDXL INT8 branch of `load_checkpoint_sdxl_hswq_weight_dtype` (`patches/comfy_quant_int8.py` L3678+):
+1. Pass `te_model_options = {"quantization_metadata": {"mixed_ops": True}}` to `comfy.sd.load_state_dict_guess_config` (`sd.py` L2528 passes `te_model_options` into `CLIP`).
+   - Do **not** pass `te_model_options["custom_operations"]`. Because `custom_operations` is None and `quantization_metadata` is non-None, `SDClipModel` (`sd1_clip.py` L113-115) calls **stock** `comfy.ops.mixed_precision_ops(quant_config, dtype, full_precision_mm=True)` and logs `Using MixedPrecisionOps for text encoder`.
+   - Each quantized `Linear` layer then runs `_load_quantized_module` (`ops.py` L1608-1609, L1409-1454): it reads that layer's `.comfy_quant` JSON, applies `format` (`int8_tensorwise`) and `convrot` / `convrot_groupsize`, and on forward runs `weight.dequantize()` (un-rotating via `dequantize_int8_convrot_weight_dtype`) followed by FP `F.linear`.
+2. Local CLIP-G key normalization on `sd` **before** `load_state_dict_guess_config` (pure dict rename, no wrapping of any function):
+   - Call a pure helper `remap_sdxl_clipg_companion_keys(sd)` that renames only `conditioner.embedders.1.*.comfy_quant` and `conditioner.embedders.1.*.weight_scale` keys from `conditioner.embedders.1.model.transformer.resblocks.<...>` to `conditioner.embedders.1.model.transformer.text_model.encoder.layers.<...>` (same key naming that `SDXL.process_clip_state_dict` L253 + `clip_text_transformers_convert` produces for weights). Confirm exact mapping against `_remap_clipg_companion_keys` (`sdxl_clip_quant.py` L228-261).
+   - Leave CLIP-L (`conditioner.embedders.0.transformer.text_model.*`) untouched (70 layers; stock prefix replacement handles them).
+3. `complete_clip_text_projection(clip)` (`sdxl_clip_quant.py` L187-220) is still needed for the missing `clip_l.transformer.text_projection.weight` parameter. It touches **only** the passed `clip` instance's parameters (verify it does no global patching before calling it — Phase 0 read check).
+4. Removals for embedded CLIP (global side effects eliminated completely):
+   - Remove `__init__.py` L170-181 import-time `_enable_int8_gemm_for_clip_text` call and `patches/clip_int8_gemm/` (`arm.py` / `__init__.py`), which monkey-patch global `Linear` methods.
+   - Remove `arm_sdxl_clip_quant_metadata` / `disarm_sdxl_clip_quant_metadata` (`sdxl_clip_quant.py` L263-333) and their call at `patches/comfy_quant_int8.py` L3723 (these wrapped global `comfy.sd.load_state_dict_guess_config`).
+   - Keep `nodes/sdxl_convrot_int8/sdxl_clip_quant.py` only as a pure helper module (pure key remap + `complete_clip_text_projection` + pure collectors).
 
-Removals:
-- Delete `__init__.py` L170-181 (`_enable_int8_gemm_for_clip_text` import-time call).
-- Delete `patches/clip_int8_gemm/` (`arm.py` and `__init__.py` — verified by grep that nothing outside imports `clip_int8_gemm` except `__init__.py` L177).
-- Remove `arm_sdxl_clip_quant_metadata` and `disarm_sdxl_clip_quant_metadata` from `nodes/sdxl_convrot_int8/sdxl_clip_quant.py` (global wrappers). Keep the pure helpers (`_remap_clipg_companion_keys`, `_collect_sdxl_clip_layers`, `_decode_comfy_quant_conf`, `_remap_sdxl_clip_layer`, `_clip_g_internal_name`).
 
-### S-2: SDXL loader local load sequence (replaces `load_state_dict_guess_config` wrapping)
+### S-2: SDXL loader local load sequence (no global patches, no global wrappers)
 
-Inside `load_checkpoint_sdxl_hswq_weight_dtype` (`patches/comfy_quant_int8.py` L3678-3759), for the `is_int8` branch, drop calls to `_clear_zimage_parity_contamination_for_sdxl()` (L3711), `apply_comfy_quant_int8_patches()` (L3716), and `arm_sdxl_clip_quant_metadata()` (L3723). Do not open `_int8_quant_conv_scope()` (L3733). Follow this exact order:
+Inside `load_checkpoint_sdxl_hswq_weight_dtype` (`patches/comfy_quant_int8.py` L3678-3759), in the `is_int8` branch:
 
-1. `sd, metadata = load_torch_file_unwrapped(ckpt_path, return_metadata=True)`; `sd = comfy.checkpoint_convert.convert_checkpoint(sd)` (`comfy/sd.py` L2373-2374).
-2. Local pre-normalization of `metadata['_quantization_metadata']['layers']`: convert `str` values to `{'format': v}` (same rule as `_patch_convert_old_quants` L643-661, done locally).
-3. **Run `convert_old_quants` first**: `model_prefix = comfy.model_detection.unet_prefix_from_state_dict(sd)` (e.g. `'model.diffusion_model.'`); `sd, metadata = core_convert_old_quants(sd, model_prefix, metadata=metadata)` (unwrapped core function). All `.comfy_quant` values become `uint8` tensors; file-embedded `.comfy_quant` keys are also kept (`comfy/utils.py` L1529-1530).
-4. **Run `_remap_clipg_companion_keys(sd)` after `convert_old_quants` and before `process_clip_state_dict`** (`sdxl_clip_quant.py` L228-261). Later `SDXL.process_clip_state_dict` (`supported_models.py` L248-258) replaces `'conditioner.embedders.1.model.'` with `'clip_g.'` and runs `clip_text_transformers_convert` on `.weight`/`.bias`; the already-remapped `.comfy_quant` / `.weight_scale` keys therefore land on the right internal module names.
-5. Compute `model_config` and dtypes using the exact Core formulas (`comfy/sd.py` L2448-2480):
-   - `model_config = comfy.model_detection.model_config_from_unet(sd, model_prefix, metadata=metadata)`
-   - `parameters = comfy.utils.calculate_parameters(sd, model_prefix)`; `weight_dtype = comfy.utils.weight_dtype(sd, model_prefix)`; if `model_config.quant_config is not None`, set `weight_dtype = None`.
-   - `load_device = comfy.model_management.get_torch_device()`; `unet_weight_dtype = list(model_config.supported_inference_dtypes)`.
-   - `unet_dtype = comfy.model_management.unet_dtype(model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)`.
-   - `manual_cast_dtype = comfy.model_management.unet_manual_cast(None, load_device, model_config.supported_inference_dtypes)` (L2476-2477, `quant_config` non-`None` branch).
-   - `model_config.set_inference_dtype(unet_dtype, manual_cast_dtype, device=load_device)` (L2480).
-6. Build `unet_ops` (S-3, `compute_dtype=manual_cast_dtype`, `disabled=set(comfy.ops.get_disabled_quant_formats(load_device))`) and set `model_options['custom_operations'] = unet_ops`. Because `custom_operations` is non-`None`, `load_state_dict_guess_config` skips its internal `convert_old_quants` (`sd.py` L2452-2454), so step 4's remapping is preserved.
-7. Build `te_model_options`: if `_collect_sdxl_clip_layers(sd, metadata)` is non-empty, compute `te_load_device = comfy.model_management.text_encoder_device()` and `te_dtype = comfy.model_management.text_encoder_dtype(te_load_device)` (matches `CLIP.__init__` `sd.py` L260-264) and set `te_model_options = {'custom_operations': build_sdxl_clip_operations(core_mp, te_dtype)}`. Pass **no** `quantization_metadata` (`SDClipModel` `sd1_clip.py` L109-115 ignores `quant_config` when `custom_operations` is supplied; layers load from state-dict `.comfy_quant` keys per `ops.py` L1409-1416).
-8. `out = comfy.sd.load_state_dict_guess_config(sd, output_vae=False, output_clip=True, output_clipvision=False, embedding_directory=folder_paths.get_folder_paths('embeddings'), output_model=True, model_options=model_options, te_model_options=te_model_options, metadata=metadata, disable_dynamic=False)`.
-9. Register `cached_patcher_init` matching the exact Core call sites (`comfy/model_patcher.py` L433-444 and L509-525):
-   - `clone(disable_dynamic=True)` calls `self.cached_patcher_init[0](*self.cached_patcher_init[1], disable_dynamic=True)` and indexes `[self.cached_patcher_init[2]]` when `len > 2`.
-   - `deepclone_multigpu` calls `self.cached_patcher_init[0](*self.cached_patcher_init[1])` (no `disable_dynamic`).
-   - Therefore define `_sdxl_reload_from_ckpt(ckpt_name, disable_dynamic=False)` that runs steps 1-10 and returns `(model_patcher, clip, None, None)`, and register:
-     `out[0].cached_patcher_init = (_sdxl_reload_from_ckpt, (ckpt_name,), 0)`
-     `out[1].patcher.cached_patcher_init = (_sdxl_reload_from_ckpt, (ckpt_name,), 1)`
-   - Do **not** register core `load_checkpoint_guess_config` or `load_checkpoint_clip_patcher` here: they would rebuild without `custom_operations` and lose INT8 CLIP and Conv2d on delegate/multigpu clones.
-10. Call `complete_clip_text_projection(out[1])` directly on the returned `clip`, then keep `summarize_int8_lora_capability(model)` (L3742) and the SDXL CUDA Graph arm (L3743-3758) unchanged.
-### S-3: UNet Conv2d via `custom_operations` (self-contained ops module)
+**Remove calls to**:
+- `_clear_zimage_parity_contamination_for_sdxl()` (L3711 — Z-Image global-op peel, not SDXL's business; see item 5 in baseline).
+- `apply_comfy_quant_int8_patches()` (L3716 — installs global wrappers listed below).
+- `arm_sdxl_clip_quant_metadata()` (L3723 — global `load_state_dict_guess_config` wrapper).
+- `_int8_quant_conv_scope()` context (L3733 — global TLS flag feeding `mixed_precision_ops_force_conv`).
+- Module-global patches installed at import by `__init__.py` that affect SDXL or others are removed in S-4 / §4 order (never relied on).
 
-New file `nodes/sdxl_convrot_int8/sdxl_conv2d_ops.py` (SDXL-only, self-contained, **no writes to shared module globals**):
-- Export `build_sdxl_unet_operations(core_mp, quant_config, compute_dtype, disabled, native_int8_helpers) -> class`:
-  - `unet_ops = core_mp(quant_config=quant_config, compute_dtype=compute_dtype, disabled=disabled)`.
-  - `Conv2d` class defined locally in this module with the same interface and behavior as `_make_quantized_conv2d` (L1001-1232), except:
-    - Uses `core_load_quantized_module` (unwrapped `comfy.ops._load_quantized_module`) directly — no `.comfy_quant` normalization needed at load time because our S-2 pre-step already produced `uint8` tensors.
-    - `_arm_conv2d_convrot` logic (same as `_arm_hswq_conv2d_convrot` L953-999): for 4D weights with `params.convrot`, set `self._hswq_convrot = True`, `self._hswq_convrot_groupsize = gs`, replace `params` with `dataclasses.replace(params, convrot=False)` so kitchen 2D-only ConvRot dequantize is never called on 4D weights.
-    - `forward_comfy_cast_weights` keeps the ConvRot online activation rotation (`native_int8_helpers.rotate_activation_nchw` + `get_hadamard_on_device`) and `cast_bias_weight` with `want_requant=True` (same L1111-1132).
-    - `convert_weight` / `set_weight` keep the unrotate/re-rotate math (`unrotate_weight_conv2d` / `rotate_weight_conv2d`), **without** touching `_lora_convert_logs` / `_lora_set_logs` shared globals (use module-local counters if logging is desired, or none).
-    - `state_dict` re-stamps `convrot: True` into `.comfy_quant` on export (same as L1078-1091, self-contained `json` import in this module).
-  - Return `unet_ops`.
+**Steps** (all state is local to this call):
+1. Read checkpoint locally with the **unwrapped** core `comfy.utils.load_torch_file(ckpt_path, return_metadata=True)` and `comfy.checkpoint_convert.convert_checkpoint(sd)` (`sd.py` L2373-2374 parity).
+2. Do **not** pre-run `convert_old_quants` on the whole checkpoint: the file already embeds all 723 `.comfy_quant` tensors as `U8` JSON bytes (header-verified, identical key set to metadata `layers`). When `model_options["custom_operations"]` is non-None (set in step 4), `load_state_dict_guess_config` skips its internal `convert_old_quants` call (`sd.py` L2452-2454).
+3. Apply local CLIP-G `.comfy_quant` / `.weight_scale` rename (S-1 step 2) on `sd`. Also verify UNet `.comfy_quant` keys (`model.diffusion_model.*.comfy_quant`, 590 = 723 − 133) are all `uint8` with JSON containing `"format": "int8_tensorwise"` (read-only sanity check in Python before passing to core; raise on mismatch rather than producing black images).
+4. Build `unet_ops` = a **freshly created** `core_mp(quant_config={}, compute_dtype=compute_dtype, full_precision_mm=False, disabled=...)` class object with only `unet_ops.Conv2d` replaced (S-3). Never pass an unwrapped shared class instance across models if any class attribute would be mutated.
+   - Set `model_options = {"custom_operations": unet_ops}`.
+   - Compute `compute_dtype` (`manual_cast_dtype`) with the exact core formula (`sd.py` L2464-2480): `model_config = comfy.model_detection.model_config_from_unet(sd, diffusion_model_prefix, metadata=metadata)`; if `model_config.quant_config is not None` set `weight_dtype = None`; `unet_dtype = comfy.model_management.unet_dtype(model_params=parameters, supported_dtypes=list(model_config.supported_inference_dtypes), weight_dtype=weight_dtype)`; `manual_cast_dtype = comfy.model_management.unet_manual_cast(None, load_device, model_config.supported_inference_dtypes)`; pass `unet_dtype`/`manual_cast_dtype` consistently (note `load_state_dict_guess_config` re-applies `model_config.set_inference_dtype` at L2480 using `model_options["dtype"]` if set — check that `model_options["dtype"]` or default matches `unet_dtype`, otherwise set `model_options["dtype"] = unet_dtype` explicitly so `compute_dtype` inside `unet_ops` is not `None` or mismatched). **Important detail to verify**: if `manual_cast_dtype` computed before `load_state_dict_guess_config` differs from what L2477 computes (L2477 runs `unet_manual_cast(None, ...)` again and should return the same value), verify in Phase 0.
+   - For UNet `Linear` layers inside `unet_ops`, keep them as the **unmodified** `core_mp(...).Linear` class (stock `forward_comfy_cast_weights`, stock LoRA handling via `weight_function`). Do not override `Linear` methods.
+5. `te_model_options = {"quantization_metadata": {"mixed_ops": True}}` (S-1).
+6. Call `out = comfy.sd.load_state_dict_guess_config(sd, output_vae=False, output_clip=True, output_clipvision=False, embedding_directory=folder_paths.get_folder_paths("embeddings"), output_model=True, model_options=model_options, te_model_options=te_model_options, metadata=metadata, disable_dynamic=False)`. VAE is loaded separately by the user's `VAELoader` (or `SDXL Checkpoint` VAE path only when VAE keys exist) — the SDXL HSWQ loader returns `(MODEL, CLIP)` per its node signature (`HSWQCheckpointLoader` outputs `["MODEL", "CLIP"]`).
+7. Register `cached_patcher_init` so `clone(disable_dynamic=True)` / `deepclone_multigpu` keep `custom_operations` (core call sites `model_patcher.py` L441 and L523):
+   - Define `_sdxl_reload_from_ckpt(ckpt_name, disable_dynamic=False)` running steps 1-9 and returning `(model_patcher, clip, None, None)`.
+   - `out[0].cached_patcher_init = (_sdxl_reload_from_ckpt, (ckpt_name,), 0)`
+   - `out[1].patcher.cached_patcher_init = (_sdxl_reload_from_ckpt, (ckpt_name,), 1)`
+8. Call `complete_clip_text_projection(out[1])` directly on the returned `clip`.
+9. Keep `summarize_int8_lora_capability(model)` and SDXL CUDA Graph arm (L3743-3758) **only if** they touch no global symbols (read-check `_load_sdxl_convrot_fast()._arm_sdxl_cudagraph` / `arm_sdxl_convrot_fast` before keeping — Phase 0). If SDXL CUDA Graph executor monkey-patches shared sampler/model functions, it must be scoped or removed.
+10. Never route SDXL INT8 into `UNETLoader` (stock `UNETLoader` `weight_dtype` dropdown only has `default`/`fp8_e4m3fn`/`fp8_e4m3fn_fast`/`fp8_e5m2` per MCP `/object_info`; `int8_tensorwise` is only on HSWQ `HSWQFP8E4M3UNetLoader`).
 
-SDXL loader's `unet_ops` construction (`compute_dtype`/`disabled` matching core `pick_operations`):
-- `model_config = comfy.model_detection.model_config_from_unet(sd, model_prefix, metadata=metadata)`
-- `load_device = comfy.model_management.get_torch_device()`
-- Compute `unet_dtype` and `manual_cast_dtype` using the exact formulas of `comfy/sd.py` L2464-2480:
-  - `unet_weight_dtype = list(model_config.supported_inference_dtypes)`; if `model_config.quant_config is not None`, pass `weight_dtype = None` to `comfy.model_management.unet_dtype(...)`.
-  - `unet_dtype = comfy.model_management.unet_dtype(model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)` (with `parameters = comfy.utils.calculate_parameters(sd, model_prefix)`).
-  - `manual_cast_dtype = comfy.model_management.unet_manual_cast(None if model_config.quant_config is not None else unet_dtype, load_device, model_config.supported_inference_dtypes)`.
-  - `model_config.set_inference_dtype(unet_dtype, manual_cast_dtype, device=load_device)`.
-- `disabled = set(comfy.ops.get_disabled_quant_formats(load_device))`.
-- `unet_ops = build_sdxl_unet_operations(core_mp, model_config.quant_config, manual_cast_dtype, disabled, native_helpers)`.
-- Put `unet_ops` in `model_options["custom_operations"]`. No TLS scope (`_int8_quant_conv_scope`) and no `ops.mixed_precision_ops` global wrapper involved.
 
-### S-4: Restore stock `comfy_kitchen` INT8 handlers (scoped removal)
+### S-3: UNet Conv2d via local `custom_operations` only (zero global `mixed_precision_ops` patching)
 
-- Remove import-time calls to `_patch_comfy_kitchen_int8_gemm_fallback()` from `__init__.py` L147-154 and L739.
-- Do not call it from the SDXL loader (since SDXL no longer calls `apply_comfy_quant_int8_patches()`).
-- Leave `_patch_comfy_kitchen_int8_gemm_fallback` itself available for the other loaders that explicitly call it (`hswq_load_convrot_int8_controlnet.py` L264-267, `hswq_load_convrot_int8_sam3.py` L45, L137, `hswq_model_patch_loader.py` L329-332) so non-SDXL families are not broken.
-- Verify at runtime that the stock `comfy_kitchen` `aten.linear` / `mm` / `addmm` handlers and `TensorWiseINT8Layout.dequantize` work for SDXL INT8 Linear, UNet Conv2d (`convert_weight` LoRA path — **unmeasured** whether stock `dequantize` handles 4D `convrot=False` tensors), and LoRA.
+New self-contained file `nodes/sdxl_convrot_int8/sdxl_conv2d_ops.py` (loaded via spec-from-path without `sys.modules` mutation, same pattern as `_load_sdxl_clip_quant`):
 
-### S-5: Log-only wrappers (SDXL scope first; shared apply removal only after per-family check)
+- Builds `unet_ops` by calling the **unwrapped** stock `comfy.ops.mixed_precision_ops` (never `ops.mixed_precision_ops` after global patches, since global patches are removed) and attaching a quantized `Conv2d` class **only to that returned class object** (`unet_ops.Conv2d = ...`).
+- `Linear` on `unet_ops` is left **100% untouched** (`unet_ops.Linear` is the stock `MixedPrecisionOps.Linear`).
+- The attached `Conv2d` implementation:
+  - Subclasses `unet_ops.Conv2d` (which is `manual_cast.Conv2d` / `disable_weight_init.Conv2d`) and overrides `_load_from_state_dict` to call the **stock** `comfy.ops._load_quantized_module` (`ops.py` L1378) when `f"{prefix}comfy_quant"` is in `state_dict`, falling back to `super()._load_from_state_dict` when no `.comfy_quant` key is present (so the 44 FP16 protected 4D convs in `waiIllustriousSDXL_v170` load normally as FP16 conv layers).
+  - Forward: when the layer was loaded with a `QuantizedTensor` (`TensorWiseINT8Layout`) weight and has no LoRA `weight_function`, dequantize via `weight.dequantize()` (which un-rotates ConvRot per `int8.py` L194-197) and run `torch.nn.functional.conv2d` with cast bias, using `CastBiasWeightContext` with `offloadable=True` so CPU offload / lowvram still works; when `weight` is not a `QuantizedTensor` or LoRA functions are attached, delegate to `super().forward_comfy_cast_weights` so stock cast/LoRA paths work.
+  - Note on ConvRot 4D dequant: verify in Phase 0 that `dequantize_int8_convrot_weight_dtype` handles 4D (Conv2d `[out, in, kh, kw]`) weights or flattens `[out, in*kh*kw]` rows (`int8.py` L139-143 notes ConvRot requires `is_weight` and `per_channel`; check shape handling of 4D `qdata` in `comfy_kitchen` before relying on it). If stock `dequantize` only accepts 2D, reshape `[out, -1]` for rotation inverse and reshape back, matching how Conv2d was quantized (verify how the pack quantized 4D weights, in Phase 0 — do not assume).
+  - LoRA on quantized Conv2d weights: if `len(self.weight_function) > 0`, dequantize (un-rotated) weight is fed through `weight_function` so LoRA patches apply on FP weights (verify `CastBiasWeightContext` behavior with `QuantizedTensor` + LoRA in Phase 0).
 
-- **SDXL loader never calls `apply_comfy_quant_int8_patches()`** after S-1/S-3, so none of the 5 log wrappers are installed by loading SDXL.
-- Do **not** delete the log wrappers from the shared `apply_comfy_quant_int8_patches()` in this SDXL-only step, because other families (Flux W4A8, Qwen W4A8, Z-Image NVFP4, SAM3, NVFP4) still call that function and their bake logging/stats code reads `_lora_attach_history`, `_lora_bake_by_key`, `_lora_patcher_stats` (verified at L1623-1625, L1887, L1909 etc.).
-- Removal from shared `apply` is deferred to Phase 4, after verifying per-family LoRA behavior without those wrappers.
+**Removed entirely from the Conv2d path**:
+- `_patch_ops_decode_and_conv` (`patches/comfy_quant_int8.py` L1235-1369): no global `ops.mixed_precision_ops` replacement (`mixed_precision_ops_force_conv` L1323-1368 deleted), no global `ops._load_quantized_module` replacement, no global `ops._decode_comfy_quant_conf` override (unless `_normalize_comfy_quant_tensor` is proven needed — pack `.comfy_quant` tensors are already `U8` with clean JSON, so stock `_load_quantized_module` consumes them without normalization; prove in Gate A/B).
+- `_int8_quant_conv_tls` / `_int8_quant_conv_scope` / `_should_inject_int8_conv` (L693-716): delete for SDXL (SD1.5 in `nodes/sd1.5 int8/` has its own file and is untouched).
+- `_patch_checkpoint_loader_simple_int8_scope` (L719-764): delete (it wraps global `sd.load_checkpoint_guess_config` and scans checkpoint keys with `safe_open` on every stock checkpoint load). Stock `CheckpointLoaderSimple` on an SDXL ConvRot INT8 file is **not** expected to run INT8 Conv2d without core support — document this explicitly instead of monkey-patching stock loaders.
 
-### Phase 0 items to measure before editing (currently unmeasured — not asserted)
-- Does stock `comfy_kitchen` `TensorWiseINT8Layout.dequantize` work on 4D weights (used by Conv2d `convert_weight` during LoRA baking)?
-- Does SDXL LoRA need `_patch_lowvram_patch_float_intermediate` or `_patch_model_patcher_dynamic_int8_lora_bake`? If yes, implement them per-instance via an SDXL-only `ModelPatcher` subclass (same pattern as SD1.5's `SD15ModelPatcher`, attached only to the instance's `__class__`) rather than a global patch.
-- Does `_patch_comfy_kitchen_rms_rope_fallback` affect SDXL? (Check what SDXL modules call.)
-- Does `_clear_zimage_parity_contamination_for_sdxl()` (L3711) alter globals belonging to Z-Image? Read and record its behavior; if it strips other families' wrappers, do not call it unconditionally in the SDXL load path.
-- Baseline measurements before Phase 1:
-  - SDXL pack load (LoRA off and LoRA on), CLIP `int8_linear` call count, UNet Conv2d classes, and SHA-256 of `__init__.py`, `patches/comfy_quant_int8.py`, `patches/clip_int8_gemm/arm.py`, `nodes/sdxl_convrot_int8/sdxl_clip_quant.py`.
-  - SDXL 25-seed trajectory gate baseline (`hswq/benchmark/sdxl_int8_traj_compare.py`, default 25 seeds, 1024x1024, 25 steps, cfg 7.0, `dpmpp_2m`/`karras`).
+### S-4: Remove SDXL dependence on global wrappers and kitchen / LowVram / LoRA-bake patches
 
----
+- Remove from `load_checkpoint_sdxl_hswq_weight_dtype` every path that leads into `apply_comfy_quant_int8_patches()` (`patches/comfy_quant_int8.py` L3375-3422).
+- For SDXL loads, the following global wrappers must never be armed: the five log wrappers (L1794, L1952, L1994, L2028, L2055), `_patch_lowvram_patch_float_intermediate` (L1372), `_patch_model_patcher_dynamic_int8_lora_bake` (L1578), `_patch_load_models_gpu_int8_nunchaku_handoff` (L1722 — Nunchaku SVDQ-specific anyway), `_patch_controllora_int8_dequant` (L2803 — verify ControlLora use; if needed by other families keep only their scoped path), `_patch_convert_old_quants` (L628 — embedded `.comfy_quant` is already `U8` dict JSON, so stock `convert_old_quants` is not needed for these files).
+- `_patch_comfy_kitchen_int8_gemm_fallback` (L2226-2588, currently also armed unconditionally in `__init__.py` L147-154 and L739) and `_patch_comfy_kitchen_rms_rope_fallback` (L2591): verify in Phase 0 which non-SDXL families call them (Z-Image/Krea2/Qwen DiT models may call `rms_rope` or kitchen int8 paths on unaligned dims). Never silently keep them for SDXL; remove SDXL's reliance on them and keep shared handlers only behind measured per-family gates (Gate D).
+- `__init__.py` L170-181 (`_enable_int8_gemm_for_clip_text` at import): delete, along with `patches/clip_int8_gemm/`.
+
+### S-5: Log-only wrappers (not part of SDXL)
+
+- None of the 5 log wrappers are permitted in the SDXL load path or armed by it. Their global removal for all families is done only after confirming Gate D on non-SDXL families (so this plan does not silently change non-SDXL log behavior without an explicit check).
+- Verification runs must not hide warnings/errors: log filters / suppressions are forbidden; real error strings and codes are reported verbatim.
+
 
 ## 3. Verification Plan (Gates)
 
-All measurements run in the live environment. Process restarts of ComfyUI are performed by the Owner (the agent does not restart processes).
+Gates run only after implementation (currently 0 gates run for this plan). Every gate runs on the real live ComfyUI runtime; no synthetic test harness substitutes. Because live `vae_decode_none_guard` currently masks VAE failures into black images, **any `[HSWQ None-guard]` line in logs is an automatic FAIL** even if the run reports `success`.
 
 ### Gate A: Separation (globals unchanged across SDXL load)
-In a freshly restarted ComfyUI process, before loading any HSWQ SDXL model (note: import-time patches already run at startup, so "unchanged across SDXL load" must be measured **before vs after SDXL load**, not before vs after import), capture `id()` / `is` identity of:
-- `comfy.ops.mixed_precision_ops`
-- `comfy.sd.load_state_dict_guess_config`
-- `comfy.sd.load_checkpoint_guess_config`
-- `comfy.sd.load_clip`
-- `comfy.utils.load_torch_file` and `comfy.utils.convert_old_quants`
-- `comfy.model_patcher.ModelPatcher.patch_weight_to_device` and `ModelPatcherDynamic.load` and `LowVramPatch.__call__`
-- `comfy_kitchen.backends.cuda.int8_linear` and `TensorWiseINT8Layout.dequantize` / `dequantize_embedding` and `_LAYOUT_DISPATCH_TABLE` entries for `aten.linear.default` / `aten.mm.default` / `aten.addmm.default`
+Capture object identities and constants before and after loading and running SDXL ConvRot INT8 via HSWQ Checkpoint Loader:
+- `comfy.ops.mixed_precision_ops` (function `is` identity — never replaced with `mixed_precision_ops_force_conv`).
+- `comfy.ops._load_quantized_module` and `comfy.ops._decode_comfy_quant_conf` (`is` identity unchanged).
+- `comfy.sd.load_state_dict_guess_config` and `comfy.sd.load_checkpoint_guess_config` (`is` identity unchanged — proves `arm_sdxl_clip_quant_metadata` and `_patch_checkpoint_loader_simple_int8_scope` are not installed).
+- `comfy.utils.convert_old_quants` (`is` identity unchanged — `_patch_convert_old_quants` not installed for SDXL scope; if removed globally verify other families pass their own gates).
+- `comfy.utils.load_torch_file`, `folder_paths.get_full_path`, `folder_paths.get_full_path_or_raise`, `nodes.LoraLoader.load_lora` (identity unchanged — 5 log wrappers gone).
+- `comfy.model_patcher.LowVramPatch`, `ModelPatcherDynamic.load`, `model_management.load_models_gpu` (identity unchanged).
+- `comfy_kitchen` linear handler override (`_patch_comfy_kitchen_int8_gemm_fallback`) not armed by SDXL load.
+- Non-SDXL identity check: after an SDXL load, run a non-ConvRot model (Krea2 or SDXL FP16 `waiIllustriousSDXL_v170.safetensors` via stock `CheckpointLoaderSimple`) and verify normal output and zero HSWQ ConvRot scope flags active.
 
-Pass criteria after Phase 1 + Phase 2:
-- All listed objects are `is`-identical before and after loading an SDXL ConvRot INT8 pack (both without LoRA and with a LoRA applied), provided LoRA per-instance handling is done via `SDXLModelPatcher` rather than globals. (If Phase 3 shows global LoRA patches are still active, that is explicitly reported as not yet cleared.)
+### Gate B: SDXL embedded CLIP + UNet weights actually loaded and consumed by stock ops
+Log and history checks (not image-guessing):
+1. Log contains `Using MixedPrecisionOps for text encoder` (`sd1_clip.py` L115) and `Using mixed precision operations` (`ops.py` L2027).
+2. Zero `unet unexpected:` entries ending in `.comfy_quant` and zero `clip` unexpected `.comfy_quant` / `weight_scale` keys. Also check `unet missing:` does not list 583 quantized Linear `.weight` keys (stock `Linear._load_from_state_dict` sets quantized weight via `QuantizedTensor`; verify `weight` is `QuantizedTensor` with `_params.convrot == True` on sampled Linear modules and on all 7 quantized Conv2d modules in SDXL model inspection via MCP node or load path — verified by inspection method permitted by Owner at that time).
+3. Embedded CLIP encode runs without `RuntimeError`, `NaN`/`Inf` tensors, or `quant_config` errors. Prompt text produces non-empty conditioning tensors (checked via ComfyUI node execution, not hand-made scripts).
+4. Un-rotation sanity: compare SDXL INT8 output against FP16 `waiIllustriousSDXL_v170.safetensors` only using the 25-seed trajectory gate below (no PSNR/MSE/dB quality claims).
 
-Also verify that SDXL's CLIP `cond_stage_model.clip_l.operations` and `.clip_g.operations` are the SDXL CLIP `ops` class (`getattr(cls, "_hswq_sdxl_clip_ops", True)` or `Linear` method marker), and UNet modules use `unet_ops.Conv2d` for quantized 4D layers and stock `manual_cast`/ops classes for FP16 protected layers.
-
-### Gate B: SDXL embedded CLIP INT8 GEMM actually runs
-- Reset `sdxl_clip_ops` counter (`reset_int8_gemm_stats()`), run `CLIPTextEncode` for positive and negative prompts.
-- Pass criteria: `int8_linear_calls > 0` (compare against the measured baseline from the same prompts). Conditioned outputs are finite (`torch.isfinite(...).all()`).
-
-### Gate C: Quality — 25-seed trajectory gate (Owner's criterion)
-- Instrument: `hswq/benchmark/sdxl_int8_traj_compare.py` (default protocol: 25 seeds, 1024x1024, steps 25, cfg 7.0, sampler `dpmpp_2m`, scheduler `karras`, `BIFURC_DROP = 0.05`, `SAME_IMG_COS = 0.98`).
-- Gate criterion: mean final cosine >= 0.95 AND 0/25 bifurcated. Compare pre-change vs post-change runs of the same pack (or against the pre-change baseline trajectory).
-- Quality metrics: **never** use PSNR / image MSE / dB to claim quality. Trajectory gate plus direct visual inspection of the VAE-decoded image.
+### Gate C: Quality — 25-seed trajectory gate + visual check + runtime cost report
+- Protocol: 25-seed trajectory comparison (`per-step latent cosine`), following `hswq/benchmark/` SDXL trajectory comparator default protocol at the standard resolution/step count of that comparator (do **not** reduce resolution or steps to save VRAM/time).
+- Pass condition: **mean final cosine ≥ 0.95 AND 0/25 bifurcated**.
+- Direct visual confirmation of the **VAE-decoded final images** (actually view the images; never trust `status=success` or `vae_decode_none_guard` output).
+- Also record wall time (`Prompt executed in ...`) for FP16 baseline and for the revised core-ops INT8 SDXL so the cost of losing HSWQ's custom Linear INT8 GEMM is reported as **measured numbers**, not assumed.
 
 ### Gate D: Other families unaffected
-- `nodes/sd1.5 int8/` SHA-256 unchanged (all files byte-identical to HEAD).
-- Run `sd1.5 controlnet 配布用.json` via MCP in live ComfyUI (Owner's workflow, via MCP only) and confirm clean completion.
+- SD1.5 (`nodes/sd1.5 int8/`): 1 byte unchanged (`git diff` empty for that directory) and existing SD1.5 runtime check passes.
+- Special hybrids: Z-Image hybrid ConvRot NVFP4 (`weight_dtype="Z Image ConvRot NVFP4"` on `HSWQFP8E4M3UNetLoader`), Qwen hybrid ConvRot W4A8 (`weight_dtype="QwenImage ConvRot W4A8"`), and Flux1 ConvRot W4A8 (`weight_dtype="Flux1 ConvRot W4A8"`) load via their designated loader options (MCP `/object_info` verified these exact dropdown values exist) and run without touching SDXL code paths. Note explicitly: since SDXL no longer calls `_clear_zimage_parity_contamination_for_sdxl`, run both orders: SDXL → Z-Image hybrid → SDXL, and Z-Image hybrid → SDXL. If Z-Image's own global pollution breaks the second order, record it as a **Z-Image-side defect** (separate issue, not hidden with an SDXL peel).
+- Krea2 and MOSS ConvRot INT8: load and run unchanged to confirm removal of `_patch_checkpoint_loader_simple_int8_scope` / `_patch_ops_decode_and_conv` / `_patch_comfy_kitchen_int8_gemm_fallback` did not regress families that previously piggy-backed on global wrappers. **This regression check is mandatory before removing shared apply functions.**
 
 ### Gate E: Hygiene
-- Zero machine-specific absolute filesystem paths in code and docs (use repository-relative paths only).
-- Zero Japanese characters in repository code and `.md` files.
-- LF line endings preserved (no CRLF injection), AST parse OK on edited Python files, `git status --short` shows only intended files, zero untracked files after commit.
+- Repo diff touches only the intended files; `nodes/sd1.5 int8/` untouched.
+- Repo `.md` and code in English only (0 kana), 0 machine absolute paths (drive-letter or home-directory paths), LF-only (CRLF 0), `git diff --check` clean, 0 untracked leftovers / `.bak` / `__pycache__` in repo, no temp scripts left on disk.
 
----
 
-## 4. Implementation Order
+## 4. Implementation Order (nothing applied until Owner orders code changes)
 
-1. **Phase 0**: Read-only measurements of the §2 "unmeasured" items and baseline SHA-256 / gate baseline. Report findings before editing.
-2. **Phase 1 (S-1 + S-2 + S-3 together, plus S-5's SDXL-only effect)**:
-   - Add `nodes/sdxl_convrot_int8/sdxl_clip_ops.py` and `nodes/sdxl_convrot_int8/sdxl_conv2d_ops.py`.
-   - Modify `nodes/sdxl_convrot_int8/sdxl_clip_quant.py` (remove global wrappers `arm_sdxl_clip_quant_metadata` / `disarm_sdxl_clip_quant_metadata`, keep helpers).
-   - Modify `patches/comfy_quant_int8.py` only inside `load_checkpoint_sdxl_hswq_weight_dtype`'s `is_int8` branch (switch to S-2 local sequence; drop `apply_comfy_quant_int8_patches()` call, `_int8_quant_conv_scope()` usage, and `arm_sdxl_clip_quant_metadata()` call; add `cached_patcher_init` factories).
-   - Modify `__init__.py`: remove L170-181 CLIP global arm block.
-   - Delete `patches/clip_int8_gemm/` (`arm.py`, `__init__.py`).
-   - Verify Gates A, B, D, E.
-3. **Phase 2 (S-4)**:
-   - Remove `__init__.py` L147-154 and L739 `_patch_comfy_kitchen_int8_gemm_fallback()` calls (leaving the function available for the other explicit callers).
-   - Verify Gate A (kitchen handlers identical across SDXL load), Gate C (25-seed gate after full removal), Gate D, Gate E.
-4. **Phase 3 (LoRA per-instance handling if Phase 0 showed it is needed)**:
-   - If SDXL LoRA requires LowVram float intermediate or dynamic bake behavior, add an SDXL-only `SDXLModelPatcher` subclass (attached only via `model_patcher.__class__ = SDXLModelPatcher` on the instance, per `attach_sd15_model_patcher` pattern in `nodes/sd1.5 int8/comfy_quant_int8.py` L1781-1789), never global.
-   - Verify Gate A, Gate C, Gate D.
-5. **Phase 4 (separate task, only on explicit instruction)**:
-   - Shared `apply_comfy_quant_int8_patches` log-wrapper removal for other families. Outside SDXL scope; not done under this plan without Owner's explicit order.
+Plan-only document; no code is modified by this plan.
 
----
+- Phase 0 (read-only checks before any edit; do not guess):
+  1. Read `complete_clip_text_projection` / `_complete_sdxl_clip_optional_params` and confirm it mutates only the passed `clip` object.
+  2. Read `_arm_sdxl_cudagraph` / `arm_sdxl_convrot_fast` (`nodes/sdxl_convrot_int8/sdxl_convrot_fast.py`) and confirm whether it monkey-patches global sampler/model functions or only attaches to the passed model instance.
+  3. Read `comfy_kitchen` `dequantize_int8_convrot_weight_dtype` and `comfy/utils.py` `_load_quantized_module` scale parameter names (`weight_scale` key consumption) for 4D Conv2d ConvRot weights, confirming 4D un-rotation handling and `_disabled_formats` values (`comfy.ops.get_disabled_quant_formats(load_device)` on this machine's `Native ops` list from MCP logs showed `int8_tensorwise` in native ops — `Native ops: w5a8_int8, float8_e4m3fn, float8_e5m2, convrot_w4a4, nvfp4, int8_tensorwise, w3a8_int8, asym_w4a8_int8, mxfp8, w6a8_int8` — so `int8_tensorwise` is not disabled on this GPU).
+  4. Trace the `unet unexpected` `model.diffusion_model...comfy_quant` keys from the 20:09:04 run (code trace only, or under Owner's explicit permission to run via MCP with `vae_decode_none_guard` not masking errors) and find which line produced keys with `model.diffusion_model.` prefix in `unexpected`. **Must be root-caused before Gate B is declared passed.**
+- Phase 1: Land S-1 + S-2 + S-3 behind `load_checkpoint_sdxl_hswq_weight_dtype` without calling `apply_comfy_quant_int8_patches()` or `arm_sdxl_clip_quant_metadata()` and remove `_clear_zimage_parity_contamination_for_sdxl()` from SDXL branch. Remove `__init__.py` import-time `_enable_int8_gemm_for_clip_text` (`patches/clip_int8_gemm/`).
+- Phase 2: Stop importing/installing SDXL-triggered global wrappers from the SDXL path (`_patch_ops_decode_and_conv` for SDXL, `_patch_checkpoint_loader_simple_int8_scope` for SDXL, 5 log wrappers, `LowVramPatch` / `ModelPatcherDynamic.load` / `mm.load_models_gpu` patches from SDXL branch). Remove `_patch_comfy_kitchen_int8_gemm_fallback` global registration at import (`__init__.py` L147-154 and L739) only after checking non-SDXL families that relied on it (G2 risk — keep scoped to non-Linear families if they still need it and verify by test).
+- Phase 3: Live sync by file copy only (no `git pull`, no moving git refs on live), then Owner restarts ComfyUI manually (agent never restarts ComfyUI).
+- Phase 4: Run Gates A–E on the restarted live instance under Owner's direction. Do not push without Owner's explicit `push` instruction.
 
 ## 5. Rollback and Commit Policy
 - Back up the pre-edit files outside the repository (`temp` directory) before Phase 1; verify SHA-256 before restoring if rollback is ordered. No `git checkout` restoration without instruction.
