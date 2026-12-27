@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.3
+
+- 修复：**SD1.5 ConvRot INT8 运行时已与全局 monkey-patch 隔离** —— 加载 SD1.5 ConvRot INT8 包时不再写入共享的 `comfy` 状态。SD1.5 专用加载器不再调用 `apply_comfy_quant_int8_patches()`，也不改写 `comfy.ops.mixed_precision_ops`：模型与 CLIP 由其自行构建（经 `comfy.model_detection`、`comfy.model_config`、`comfy.sd.CLIP`），通过 `custom_operations` 传入专用算子类，并使用 `SD15ModelPatcher` 与按实例替换的 `_SD15LowVramPatch`，共享的 `LowVramPatch` 不被修改。`nodes/sd1.5 int8/comfy_quant_int8.py` 中的旧全局 `_patch_*` 函数已删除（约 2,920 → 1,650 行），显式选择 `SD1.5 ConvRot INT8` 时直接进入 SD1.5 专用加载器。HSWQ Checkpoint Loader 的 `weight_dtype` 列表删除了 `default`（选项现为 `SDXL ConvRot INT8` 与 `SD1.5 ConvRot INT8`），堵住了进入 SDXL 辅助路径的自动分流。实测：16 个受监视全局函数的变更数为 0（其他包的 wrapper 原样保留）；25-seed 轨迹与修改前加载器一致（无 LoRA：mean 1.00000000 / min 0.99999976；带 LoRA：mean 0.99999999 / min 0.99999988；bifurcated 0/25）。
+- 查看 [发布说明 v3.8.3](v3.8.3.md)。
+
 ## Version 3.8.2
 
 - 新增：**Moss-Image Prompt Enhancer 的 OpenCode Go 云端 LLM 后端** —— 新增 `llm_backend` 控件选择描述生成器：`local_clip`（默认，原有本地通路保持不变）或 `opencode_cloud`，后者调用 OpenAI 兼容的 OpenCode Go API（`/chat/completions`）。API key 在节点内输入（`opencode_api_key`），模型 ID 在 `opencode_model`（默认 `deepseek-v4.1-flash`），端点地址在 `opencode_base_url`（默认 `https://opencode.ai/zen/go/v1`）；OpenCode Go 会拒绝缺少该请求头的请求，因此 `x-opencode-session` 由节点自动附加。请求发送内置 system prompt、temperature / top_p / max_tokens，以及可选的 `image`（data URI）；返回的描述仍由连接的 `moss_image` clip 编码。在实时 API 上实测：`deepseek-v4.1-flash` 支持文本与图像输入，`beam-contributor`（免费）仅支持文本，图像输入返回 HTTP 400。节点还会输出所用 LLM 的日志（`LLM used: source=opencode_cloud / local_vision_llm / local_clip / none`，含模型名、字符数与耗时）。
