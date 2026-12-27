@@ -643,7 +643,6 @@ try:
                 req = {
                     "ckpt_name": (folder_paths.get_filename_list("checkpoints"), {"tooltip": "SDXL or SD1.5 checkpoint to load MODEL and CLIP from (same as standard Load Checkpoint)."}),
                     "weight_dtype": ([
-                        "default",
                         # SDXL-only marker. Distinct from the SD1.5 ConvRot INT8
                         # path so the loader can branch per architecture; never
                         # reuse the raw "int8_tensorwise" name across families.
