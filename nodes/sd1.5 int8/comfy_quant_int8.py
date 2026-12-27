@@ -1104,6 +1104,7 @@ class _Sd15CudaGraphExecutor:
         self._base = base_model
         self._orig = base_model.apply_model
         self._graphs = {}
+        self._capture_stream = None  # retained capture stream (never freed between captures)
         self._captures = 0
         self._skip = set()
         base_model.apply_model = self._call
@@ -1127,6 +1128,14 @@ class _Sd15CudaGraphExecutor:
                 if torch.is_tensor(v)
             )
         )
+        to_c = c.get("transformer_options")
+        to_sig = tuple(
+            sorted(
+                (str(k), tuple(v.shape), str(v.dtype))
+                for k, v in (to_c.items() if isinstance(to_c, dict) else ())
+                if torch.is_tensor(v)
+            )
+        )
         ctrl = c.get("control")
         if isinstance(ctrl, dict):
             ctrl_sig = tuple(
@@ -1146,7 +1155,7 @@ class _Sd15CudaGraphExecutor:
             )
         else:
             ctrl_sig = ()
-        return (tuple(x.shape), str(x.dtype), str(x.device), tens, ctrl_sig)
+        return (tuple(x.shape), str(x.dtype), str(x.device), tens, ctrl_sig, to_sig)
 
     def _call(self, x, t, **c):
         import torch
@@ -1165,13 +1174,19 @@ class _Sd15CudaGraphExecutor:
         if ent is None:
             ent = self._capture(x, t, c)
             self._graphs[key] = ent
-        sx, st, sc, sc_ctrl, graph, sy = ent
+        sx, st, sc, sc_ctrl, graph, sy, sc_to = ent
         sx.copy_(x)
         st.copy_(t)
         for k, buf in sc.items():
             src = c[k]
             if torch.is_tensor(src):
                 buf.copy_(src)
+        to_src = c.get("transformer_options")
+        if isinstance(to_src, dict):
+            for k, buf in sc_to.items():
+                src = to_src.get(k)
+                if torch.is_tensor(src):
+                    buf.copy_(src)
         ctrl = c.get("control")
         if sc_ctrl is not None and isinstance(ctrl, dict):
             for k, buf_list in sc_ctrl.items():
@@ -1249,6 +1264,11 @@ class _Sd15CudaGraphExecutor:
             for k, v in c.items()
             if torch.is_tensor(v)
         }
+        sc_to = {
+            k: v.to(dev).clone()
+            for k, v in (c["transformer_options"].items() if isinstance(c.get("transformer_options"), dict) else ())
+            if torch.is_tensor(v)
+        }
         ctrl = c.get("control")
         if isinstance(ctrl, dict):
             sc_ctrl = {
@@ -1265,7 +1285,10 @@ class _Sd15CudaGraphExecutor:
         def _make_c_in():
             out_c = {k: (sc[k] if torch.is_tensor(v) else v) for k, v in c.items()}
             if "transformer_options" in c and isinstance(c["transformer_options"], dict):
-                out_c["transformer_options"] = dict(c["transformer_options"])
+                out_c["transformer_options"] = {
+                    k: (sc_to[k] if k in sc_to else v)
+                    for k, v in c["transformer_options"].items()
+                }
             if sc_ctrl is not None:
                 # UNetModel.apply_control mutates control[name] via .pop(); pass
                 # a fresh list copy referencing the static GPU buffers on each run.
@@ -1298,23 +1321,54 @@ class _Sd15CudaGraphExecutor:
 
         _SD15_IN_GRAPH_CAPTURE = True
         try:
-            s = torch.cuda.Stream(device=dev)
+            # Keep one capture stream alive for the lifetime of the executor so
+            # stream-bound resources (cuBLAS workspaces / capture context) are not
+            # torn down and reused by later graphs' replays.
+            if self._capture_stream is None:
+                self._capture_stream = torch.cuda.Stream(device=dev)
+            s = self._capture_stream
             s.wait_stream(torch.cuda.current_stream())
             with _GraphCaptureSafeScope():
                 with torch.cuda.stream(s):
                     for _ in range(3):
-                        self._orig(sx, st, **_make_c_in())
+                        y_warm = self._orig(sx, st, **_make_c_in())
                     s.synchronize()
+                    # Output buffer is allocated outside the capture so replay
+                    # writes into memory owned by the executor (not graph-internal
+                    # memory nodes that depend on replay lifetime).
+                    sy_buf = torch.empty_like(y_warm)
+                    del y_warm
                     graph = torch.cuda.CUDAGraph()
                     c_cap = _make_c_in()
-                    with torch.cuda.graph(graph, stream=s, capture_error_mode="relaxed"):
-                        sy = self._orig(sx, st, **c_cap)
+                    # Manual capture_begin/capture_end (same stream `s`) instead of
+                    # `with torch.cuda.graph(...)`, because graph.__enter__ calls
+                    # torch.cuda.empty_cache(), which under cudaMallocAsync trims
+                    # graph pools' free blocks backing earlier graphs' intermediates.
+                    torch.cuda.synchronize()
+                    graph.capture_begin(capture_error_mode="relaxed")
+                    try:
+                        sy_out = self._orig(sx, st, **c_cap)
+                        sy_buf.copy_(sy_out)
+                        # cudaMallocAsync: every allocation made during capture
+                        # becomes a graph alloc node. A tensor that survives
+                        # capture_end() has NO matching in-graph free node, so
+                        # each replay re-allocates it and nothing frees it; the
+                        # next launch of that graph is then rejected
+                        # (cudaGraphLaunch with unfreed alloc -> Fatal abort,
+                        # preceded by "uncaptured free of a captured
+                        # allocation"). Drop every capture-scoped reference
+                        # here so the free is recorded inside the graph.
+                        del sy_out
+                        del c_cap
+                    except BaseException:
+                        try:
+                            graph.capture_end_pre()
+                        except Exception:
+                            pass
+                        raise
+                    graph.capture_end()
                 torch.cuda.current_stream().wait_stream(s)
                 torch.cuda.synchronize()
-                # ComfyUI 0.50's default cudaMallocAsync allocator only makes
-                # memory allocated inside a capture valid after a replay. Without
-                # this replay the captured output is read/destroyed while still
-                # pending, and c10's warn_or_error_on_sync aborts the process.
                 graph.replay()
                 torch.cuda.synchronize()
         except Exception as exc:  # noqa: BLE001
@@ -1337,9 +1391,9 @@ class _Sd15CudaGraphExecutor:
         )
         _console(
             f"[HSWQ INT8][SD1.5 graph] captured #{self._captures} "
-            f"x={tuple(x.shape)} ctx={ctx_shape} norm={sy.norm().item():.3f}"
+            f"x={tuple(x.shape)} ctx={ctx_shape} norm={sy_buf.norm().item():.3f}"
         )
-        return (sx, st, sc, sc_ctrl, graph, sy)
+        return (sx, st, sc, sc_ctrl, graph, sy_buf, sc_to)
 
 
 def _staticize_for_capture(model) -> bool:
