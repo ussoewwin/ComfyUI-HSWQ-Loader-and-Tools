@@ -1,39 +1,36 @@
-"""
-ComfyUI core-safe patches for native comfy_quant INT8 (int8_tensorwise).
+"""Isolated SD1.5 ConvRot INT8 runtime (inside nodes/sd1.5 int8).
 
-Upstream MixedPrecisionOps only quant-loads Linear / Embedding / MoE.
-SD UNet INT8 checkpoints also store Conv2d weights as int8 + comfy_quant, which
-fails with: Only Tensors of floating point and complex dtype can require gradients.
-
-Also normalizes bare-string / double-encoded comfy_quant JSON some exporters write.
-
-LoRA: native Linear already has convert_weight + set_weight (dequant → bake →
-requant, same idea as BobJohnson24/ComfyUI-INT8-Fast). Injected Conv2d must
-mirror that set_weight; without it ModelPatcher falls back to rounding into
-int8 and LoRA deltas on Conv layers vanish.
-
-Vendored under nodes/sd1.5 int8 for SD1.5 ConvRot INT8 loading.
-Runtime monkey-patch only — do not permanently edit ComfyUI-master, and do not
-import this module from ComfyUI-nunchaku-unofficial-loader (copy lives here).
+Contains only the SD1.5-specific Conv2d INT8 classes/kernels, the whole-denoiser
+CUDA Graph replay executor, and instance-scoped ModelPatcher / custom_operations
+helpers. No global monkey-patching of comfy / comfy_kitchen exists in this file.
 """
 from __future__ import annotations
-
 import contextlib
+
 import json
+
 import logging
+
 import os
+
 import threading
 
 logger = logging.getLogger(__name__)
+
 _PATCHES_APPLIED = False
 
-# LoRA bake path logs (rate-limited so console stays readable)
 _LORA_CONVERT_LOG_MAX = 0  # quiet; Status dump is enough
+
 _LORA_SET_LOG_MAX = 0
+
 _LORA_PATCHER_LOG_MAX = 0  # per-key bake lines off; Status dump is enough
+
 _lora_convert_logs = 0
+
 _lora_set_logs = 0
+
 _lora_patcher_logs = 0
+
 _lora_patcher_stats = {
     "calls": 0,
     "with_set_func": 0,
@@ -41,7 +38,6 @@ _lora_patcher_stats = {
     "with_convert_func": 0,
 }
 
-# LoRA key attach / skip accounting (last load_lora_for_models call)
 _lora_attach_last = {
     "lora_name": "",
     "strength_model": None,
@@ -56,17 +52,50 @@ _lora_attach_last = {
     "mapped_but_not_attached": [],
     "add_patches_skipped_unet": [],
 }
-# One entry per load_lora_for_models call (stacked loaders → multiple entries)
+
 _lora_attach_history = []
-# key -> "requant" | "int8_round" recorded during bake
+
 _lora_bake_by_key = {}
-# Set by LoraLoader.load_lora wrap (and cleared after attach)
+
 _current_lora_name = None
+
 _current_lora_strength_model = None
+
 _current_lora_strength_clip = None
+
 _lora_shape_skips = []  # list of (lora_name, key, reason)
+
 _LORA_SKIP_PRINT_MAX = 40
 
+_ADAPTER_TYPE_NAMES = frozenset({"lora", "loha", "lokr", "oft", "boft", "glora"})
+
+_int8_quant_conv_tls = threading.local()
+
+_SD15_IN_GRAPH_CAPTURE = False
+
+_SD15_GRAPH_ARM_DISABLED = False
+
+_ROT_POOL_NCHW: dict = {}
+
+_INT8_CONV_STATS = {"imma_triton": 0, "imma_torch": 0, "fallback": 0}
+
+_TRITON_TRIED = False
+
+_TRITON_KERNELS = None
+
+_AQ_POOL: dict = {}
+
+_HADAMARD_CACHE: dict = {}
+
+_OPS_PATCH_VER = 4  # Conv2d ConvRot: cache H on module GPU (no per-fwd CPU→CUDA)
+
+_ROT_POOL_NCHW: dict = {}
+
+_LORA_HOOK_OWNER = "sd15_int8"
+
+_SD15_LOWVRAM_CLS = None
+
+import comfy.model_patcher as _sd15_mp
 
 def _console(msg: str) -> None:
     """Always visible in ComfyUI console (print + INFO)."""
@@ -83,210 +112,9 @@ def _console(msg: str) -> None:
         pass
 
 
-def record_lora_shape_skip(lora_name: str, key: str, reason: str) -> None:
-    """Called from LoraDiff reshape/numel skip path."""
-    _lora_shape_skips.append((str(lora_name), str(key), str(reason)))
-
-
-def _basename_lora(name: str) -> str:
-    if not name:
-        return name
-    return os.path.basename(str(name).replace("\\", "/"))
-
-
-# WeightAdapterBase class attrs — NOT filenames (was the lora=lora bug)
-_ADAPTER_TYPE_NAMES = frozenset({"lora", "loha", "lokr", "oft", "boft", "glora"})
-
-
-def _looks_like_lora_filename(s) -> bool:
-    if not isinstance(s, str):
-        return False
-    s = s.strip()
-    if not s or s.lower() in _ADAPTER_TYPE_NAMES:
-        return False
-    low = s.lower()
-    if low.endswith((".safetensors", ".pt", ".ckpt", ".bin", ".sft")):
-        return True
-    if "/" in s or "\\" in s:
-        return True
-    # Short folder-relative names without extension still count as filenames
-    if len(s) >= 2 and not s.startswith("diffusion_model"):
-        return True
-    return False
-
-
 def _lora_line(msg: str) -> None:
     """One visible console line (print only — no print+logger twin)."""
     print(msg, flush=True)
-
-
-def _slot_skip_count(entry: dict) -> int:
-    return len(entry.get("not_mapped") or []) + len(
-        entry.get("mapped_but_not_attached") or []
-    )
-
-
-def _slot_applied_count(entry: dict) -> int:
-    return int(entry.get("applied_unet") or 0) + int(entry.get("applied_clip") or 0)
-
-
-def _format_lora_slot_line(slot_i: int, entry: dict, include_bake: bool = False) -> str:
-    """lora_name / applied_keys / skipped_keys — always present."""
-    name = entry.get("lora_name") or "(unknown)"
-    sm = entry.get("strength_model")
-    sc = entry.get("strength_clip")
-    u = int(entry.get("applied_unet") or 0)
-    c = int(entry.get("applied_clip") or 0)
-    applied = u + c
-    skip = _slot_skip_count(entry)
-    parts = [
-        f"Slot {slot_i}:",
-        f"lora_name='{name}'",
-        f"applied_keys={applied} (unet={u} clip={c})",
-        f"skipped_keys={skip}",
-    ]
-    if sm is not None:
-        parts.append(f"strength_model={sm}")
-    if sc is not None:
-        parts.append(f"strength_clip={sc}")
-    if include_bake:
-        verdict, rq, ir, nb = _per_lora_bake_verdict(entry)
-        parts.append(f"bake rq={rq} ir={ir} nb={nb}")
-        if verdict == "OK_requant":
-            parts.append("→ APPLIED ✓")
-        elif verdict == "BROKEN_int8_round":
-            parts.append("→ BROKEN ✗")
-        elif verdict == "N/A_CLIP_only":
-            parts.append("→ CLIP_only ✓")
-        else:
-            parts.append(f"→ {verdict}")
-    else:
-        if applied > 0:
-            parts.append("→ APPLIED ✓")
-        else:
-            parts.append("→ SKIPPED ✗")
-    return f"[HSWQ LoRA Status] {' | '.join(parts)}"
-
-
-def _log_lora_slot_attach(entry: dict) -> None:
-    """Emit one Status line immediately when a LoRA is attached (any loader)."""
-    n = len(_lora_attach_history)
-    if n == 1:
-        _lora_line("[HSWQ LoRA Status] Processing LoRA slot(s):")
-    _lora_line(_format_lora_slot_line(n, entry, include_bake=False))
-    _lora_line(
-        f"[HSWQ LoRA Status]   file_keys={entry.get('lora_file_keys', 0)} "
-        f"mapped={entry.get('mapped_keys', 0)} "
-        f"not_mapped={len(entry.get('not_mapped') or [])} "
-        f"mapped_not_attached={len(entry.get('mapped_but_not_attached') or [])}"
-    )
-
-
-def _set_current_lora_name(name, strength_model=None, strength_clip=None) -> None:
-    """Store real filename/UI name; never store adapter type 'lora'."""
-    global _current_lora_name, _current_lora_strength_model, _current_lora_strength_clip
-    if _looks_like_lora_filename(name):
-        _current_lora_name = _basename_lora(name)
-    if strength_model is not None:
-        _current_lora_strength_model = strength_model
-    if strength_clip is not None:
-        _current_lora_strength_clip = strength_clip
-
-
-def _path_is_under_loras_dir(path: str) -> bool:
-    """True if path is inside any registered loras/ folder (any loader)."""
-    if not path:
-        return False
-    try:
-        import folder_paths
-
-        bases = folder_paths.get_folder_paths("loras") or []
-    except Exception:
-        bases = []
-    norm = os.path.normcase(os.path.abspath(str(path)))
-    for base in bases:
-        try:
-            b = os.path.normcase(os.path.abspath(str(base)))
-            if norm == b or norm.startswith(b + os.sep):
-                return True
-        except Exception:
-            continue
-    # Fallback when folder list not ready yet
-    low = str(path).replace("\\", "/").lower()
-    return "/loras/" in low or low.endswith("/loras")
-
-
-def _resolve_lora_name(loaded_patches=None) -> str:
-    """Filename for the LoRA currently being attached (any loader → common hooks)."""
-    global _current_lora_name
-    if _looks_like_lora_filename(_current_lora_name):
-        return _basename_lora(_current_lora_name)
-
-    try:
-        import inspect
-
-        # Common local names used by many LoRA loader nodes / helpers
-        keys = (
-            "lora_name",
-            "lora_path",
-            "lora",
-            "path",
-            "filename",
-            "file_path",
-            "lora_file",
-            "name",
-        )
-        for frame in inspect.stack()[1:24]:
-            loc = frame.frame.f_locals
-            for key in keys:
-                cand = loc.get(key)
-                if _looks_like_lora_filename(cand):
-                    return _basename_lora(cand)
-            # Widget-style dicts: {'lora': '<file>', 'on': True, 'strength': ...}
-            for cand in loc.values():
-                if not isinstance(cand, dict):
-                    continue
-                ui = cand.get("lora")
-                if _looks_like_lora_filename(ui) and (
-                    "strength" in cand or "on" in cand or "strengthTwo" in cand
-                ):
-                    return _basename_lora(ui)
-    except Exception:
-        pass
-
-    return f"unknown_lora#{len(_lora_attach_history) + 1}"
-
-
-def reset_int8_lora_log_counters() -> None:
-    global _lora_convert_logs, _lora_set_logs, _lora_patcher_logs
-    global _current_lora_name, _current_lora_strength_model, _current_lora_strength_clip
-    _lora_convert_logs = 0
-    _lora_set_logs = 0
-    _lora_patcher_logs = 0
-    _lora_patcher_stats.update(
-        calls=0, with_set_func=0, without_set_func=0, with_convert_func=0
-    )
-    _lora_shape_skips.clear()
-    _lora_attach_history.clear()
-    _lora_bake_by_key.clear()
-    _current_lora_name = None
-    _current_lora_strength_model = None
-    _current_lora_strength_clip = None
-    _lora_attach_last.update(
-        lora_name="",
-        strength_model=None,
-        strength_clip=None,
-        lora_file_keys=0,
-        mapped_keys=0,
-        applied_unet=0,
-        applied_clip=0,
-        applied_unet_keys=[],
-        applied_clip_keys=[],
-        not_mapped=[],
-        mapped_but_not_attached=[],
-        add_patches_skipped_unet=[],
-    )
-    dump_int8_lora_bake_stats._dumped_this_load = False
 
 
 def summarize_int8_lora_capability(model) -> dict:
@@ -463,151 +291,6 @@ def _probe_path_comfy_quant_int8(path: str) -> bool:
     return False
 
 
-def _normalize_comfy_quant_tensor(value):
-    import torch
-
-    conf = decode_comfy_quant_conf(value)
-    if conf is None:
-        return None
-    return torch.tensor(list(json.dumps(conf).encode("utf-8")), dtype=torch.uint8)
-
-
-def _patch_convert_old_quants() -> bool:
-    try:
-        import torch
-        import comfy.utils as utils_module
-    except ImportError:
-        return False
-
-    original = getattr(utils_module, "convert_old_quants", None)
-    if original is None or getattr(original, "_hswq_int8_patched", False):
-        return False
-
-    def convert_old_quants_pre(state_dict, model_prefix="", metadata=None):
-        if metadata is None:
-            metadata = {}
-        # Normalize string layer configs in metadata before upstream json.dumps(v).
-        if isinstance(metadata, dict) and "_quantization_metadata" in metadata:
-            try:
-                quant_meta = json.loads(metadata["_quantization_metadata"])
-            except (TypeError, json.JSONDecodeError):
-                quant_meta = None
-            if isinstance(quant_meta, dict) and isinstance(quant_meta.get("layers"), dict):
-                layers = quant_meta["layers"]
-                changed = False
-                for k, v in list(layers.items()):
-                    if isinstance(v, str):
-                        layers[k] = {"format": v}
-                        changed = True
-                    elif not isinstance(v, dict):
-                        raise TypeError(
-                            f"quantization layer config for {k} must be dict or format string, got {type(v).__name__}"
-                        )
-                if changed:
-                    metadata = dict(metadata)
-                    metadata["_quantization_metadata"] = json.dumps(quant_meta)
-
-        state_dict, metadata = original(state_dict, model_prefix=model_prefix, metadata=metadata)
-
-        # Re-normalize any .comfy_quant tensors (file-embedded or metadata-written).
-        for key in list(state_dict.keys()):
-            if not key.endswith(".comfy_quant"):
-                continue
-            normalized = _normalize_comfy_quant_tensor(state_dict[key])
-            if normalized is None:
-                state_dict.pop(key, None)
-            else:
-                state_dict[key] = normalized
-        return state_dict, metadata
-
-    convert_old_quants_pre._hswq_int8_patched = True
-    utils_module.convert_old_quants = convert_old_quants_pre
-    return True
-
-
-def _quant_config_has_int8_tensorwise(quant_config) -> bool:
-    """True if MixedPrecisionOps quant_config targets int8_tensorwise layers."""
-    if not isinstance(quant_config, dict) or not quant_config:
-        return False
-    for v in quant_config.values():
-        if isinstance(v, dict) and v.get("format") == "int8_tensorwise":
-            return True
-        if v == "int8_tensorwise":
-            return True
-    return False
-
-
-# INT8 Conv2d inject must NOT run for FP MixedPrecisionOps.
-# detect_layer_quantization() only returns {"mixed_ops": True} for both INT8 and FP8,
-# so we gate Conv2d injection on this load-scoped flag (set only in INT8 load helpers).
-_int8_quant_conv_tls = threading.local()
-
-
-@contextlib.contextmanager
-def _int8_quant_conv_scope():
-    prev = getattr(_int8_quant_conv_tls, "active", False)
-    _int8_quant_conv_tls.active = True
-    try:
-        yield
-    finally:
-        _int8_quant_conv_tls.active = prev
-
-
-def _should_inject_int8_conv(quant_config) -> bool:
-    if getattr(_int8_quant_conv_tls, "active", False):
-        return True
-    import sys
-    for _m in sys.modules.values():
-        if getattr(_m, "__name__", "").endswith("patches.comfy_quant_int8"):
-            _tls = getattr(_m, "_int8_quant_conv_tls", None)
-            if _tls is not None and bool(getattr(_tls, "active", False)):
-                return True
-    return _quant_config_has_int8_tensorwise(quant_config)
-
-
-def _model_has_int8_quantized_weights(model) -> bool:
-    """True if model already carries INT8 / QuantizedTensor weights (post-load).
-
-    Accepts a ModelPatcher/ModelPatcherDynamic (unwraps to the inner module)
-    as well as a bare nn.Module. load_diffusion_model returns a patcher, so
-    calling named_modules() on it directly raised AttributeError (measured in
-    the native convert node benchmark, 2026-10-17).
-    """
-    try:
-        import torch
-        from comfy.quant_ops import QuantizedTensor
-    except ImportError:
-        return False
-    if model is None:
-        return False
-    if hasattr(model, "named_modules"):
-        root = model
-    elif hasattr(model, "model"):
-        root = model.model
-    else:
-        return False
-    if not hasattr(root, "named_modules"):
-        return False
-    for _, module in root.named_modules():
-        w = getattr(module, "weight", None)
-        if w is None:
-            continue
-        if isinstance(w, QuantizedTensor):
-            return True
-        dtype = getattr(w, "dtype", None)
-        if dtype is not None and dtype in (torch.int8, getattr(torch, "qint8", torch.int8)):
-            return True
-    return False
-
-
-_SD15_IN_GRAPH_CAPTURE = False
-
-# Trajectory bench / conversion-node self-check set this True: those loads
-# measure eager INT8 with their own instrumentation (SA2) and must not arm
-# the production CUDA-graph executor. Production loaders keep the default.
-_SD15_GRAPH_ARM_DISABLED = False
-
-
 def _rotate_activation_nhwc(x_nhwc, h_matrix, group_size: int):
     """Pooled bf16/fp16 rotate of an NHWC tensor's channel axis (no permute-back).
 
@@ -633,16 +316,6 @@ def _rotate_activation_nhwc(x_nhwc, h_matrix, group_size: int):
         _ROT_POOL_NCHW[key] = out
     torch.matmul(xg, h, out=out.view(B, Hh * Ww, group_count, group_size))
     return out
-
-
-_ROT_POOL_NCHW: dict = {}
-
-
-_INT8_CONV_STATS = {"imma_triton": 0, "imma_torch": 0, "fallback": 0}
-
-_TRITON_TRIED = False
-_TRITON_KERNELS = None
-_AQ_POOL: dict = {}
 
 
 def _get_triton_convrot_kernels():
@@ -936,11 +609,6 @@ def _int8_conv_rot_imma(module, x):
     return out.contiguous()
 
 
-# --- ConvRot-only helpers (plain INT8 path never calls these) ---
-_HADAMARD_CACHE: dict = {}
-_OPS_PATCH_VER = 4  # Conv2d ConvRot: cache H on module GPU (no per-fwd CPU→CUDA)
-
-
 def _build_hadamard(size: int, device="cpu", dtype=None):
     """Build Hadamard in float32 then cast (bf16/fp16 kron destroys online fidelity)."""
     import math
@@ -970,23 +638,6 @@ def _build_hadamard(size: int, device="cpu", dtype=None):
         h_matrix = h_matrix.to(dtype=dtype)
     _HADAMARD_CACHE[cache_key] = h_matrix
     return h_matrix
-
-
-def _rotate_last_dim(x, h_matrix, group_size: int):
-    """Online act rotation → float32 (no bf16 mid-cast before Conv/Linear)."""
-    import torch
-
-    orig_shape = x.shape
-    features = orig_shape[-1]
-    if features % group_size != 0:
-        raise ValueError(f"features {features} not divisible by group_size {group_size}")
-    group_count = features // group_size
-    if x.dtype == torch.float32 and h_matrix.device == x.device and h_matrix.dtype == torch.float32:
-        x_grouped = x.reshape(-1, group_count, group_size)
-        return torch.matmul(x_grouped, h_matrix).reshape(orig_shape)
-    x_f = x.reshape(-1, group_count, group_size).float()
-    h = h_matrix.to(dtype=torch.float32, device=x.device)
-    return torch.matmul(x_f, h).reshape(orig_shape)
 
 
 def _rotate_activation_nchw(x, h_matrix, group_size: int, out_dtype=None):
@@ -1026,9 +677,6 @@ def _rotate_activation_nchw(x, h_matrix, group_size: int, out_dtype=None):
     xg = x.permute(0, 2, 3, 1).contiguous().view(B, Hh * Ww, group_count, group_size)
     torch.matmul(xg, h, out=out.view(B, Hh * Ww, group_count, group_size))
     return out.permute(0, 3, 1, 2).contiguous()
-
-
-_ROT_POOL_NCHW: dict = {}
 
 
 def _unrotate_last_dim(x, h_matrix, group_size: int):
@@ -1362,929 +1010,6 @@ def _make_quantized_conv2d(ops_module, MixedPrecisionOps, disabled):
             return tuple(x for x in reversed(self.padding) for _ in range(2))
 
     return Conv2d
-
-
-def _patch_ops_decode_and_conv() -> bool:
-    try:
-        import comfy.ops as ops_module
-    except ImportError:
-        return False
-
-    ops_module._decode_comfy_quant_conf = decode_comfy_quant_conf
-
-    original_load = getattr(ops_module, "_load_quantized_module", None)
-    if original_load is None:
-        return False
-
-    if not getattr(original_load, "_hswq_int8_decode_patched", False):
-
-        def _load_quantized_module_patched(
-            module,
-            super_load,
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-            load_extra_params=False,
-        ):
-            key = f"{prefix}comfy_quant"
-            if key in state_dict:
-                normalized = _normalize_comfy_quant_tensor(state_dict[key])
-                if normalized is None:
-                    state_dict.pop(key, None)
-                else:
-                    state_dict[key] = normalized
-            return original_load(
-                module,
-                super_load,
-                state_dict,
-                prefix,
-                local_metadata,
-                strict,
-                missing_keys,
-                unexpected_keys,
-                error_msgs,
-                load_extra_params=load_extra_params,
-            )
-
-        _load_quantized_module_patched._hswq_int8_decode_patched = True
-        ops_module._load_quantized_module = _load_quantized_module_patched
-
-    # Also normalize Embedding's direct json.loads path by wrapping Embedding._load_from_state_dict
-    # is covered if convert_old_quants + file markers are normalized; keep load wrapper as safety.
-
-    original_mp = getattr(ops_module, "mixed_precision_ops", None)
-    if original_mp is None or not callable(original_mp):
-        return False
-    # Versioned so ConvRot branch upgrade re-applies; plain path unchanged.
-    if getattr(original_mp, "_hswq_int8_ops_ver", 0) >= _OPS_PATCH_VER:
-        return True
-
-    def mixed_precision_ops_force_conv(
-        quant_config=None, compute_dtype=None, full_precision_mm=False, disabled=None
-    ):
-        if quant_config is None:
-            quant_config = {}
-        if compute_dtype is None:
-            import torch
-
-            compute_dtype = torch.bfloat16
-        if disabled is None:
-            disabled = []
-        result = original_mp(
-            quant_config=quant_config,
-            compute_dtype=compute_dtype,
-            full_precision_mm=full_precision_mm,
-            disabled=disabled,
-        )
-        # Inject Quantized Conv2d only during INT8 load scope (or explicit
-        # int8_tensorwise quant_config). FP MixedPrecisionOps must keep upstream
-        # Conv2d — detect_layer_quantization() is {"mixed_ops": True} for both.
-        if _should_inject_int8_conv(quant_config):
-            result.Conv2d = _make_quantized_conv2d(ops_module, result, disabled)
-        return result
-
-    mixed_precision_ops_force_conv._hswq_int8_conv_patched = True
-    mixed_precision_ops_force_conv._hswq_int8_ops_ver = _OPS_PATCH_VER
-    ops_module.mixed_precision_ops = mixed_precision_ops_force_conv
-    return True
-
-
-def _patch_lowvram_patch_float_intermediate() -> bool:
-    """Fix LowVramPatch intermediate_dtype for INT8 / QuantizedTensor weights.
-
-    Upstream LowVramPatch passes intermediate_dtype=weight.dtype. When the
-    weight is still int8/Char (or a QuantizedTensor), LoRA matmul casts to
-    int8 and either errors or silently produces a no-op delta — same bug as
-    BobJohnson24/ComfyUI-INT8-Fast#76.
-    """
-    try:
-        import torch
-        import comfy.lora
-        import comfy.model_patcher as mp
-        from comfy.quant_ops import QuantizedTensor
-    except ImportError:
-        return False
-
-    LowVramPatch = getattr(mp, "LowVramPatch", None)
-    if LowVramPatch is None:
-        return False
-    original = getattr(LowVramPatch, "__call__", None)
-    if original is None or getattr(original, "_hswq_int8_lora_dtype", False):
-        return getattr(original, "_hswq_int8_lora_dtype", False)
-
-    def __call__(self, weight):
-        patches = (
-            self.prepared_patches
-            if self.prepared_patches is not None
-            else self.patches[self.key]
-        )
-        w = weight
-        if isinstance(w, QuantizedTensor):
-            w = w.dequantize()
-        dtype = getattr(w, "dtype", None)
-        if dtype is not None and hasattr(dtype, "is_floating_point") and not dtype.is_floating_point:
-            idtype = torch.float32
-        elif dtype is not None and hasattr(dtype, "is_floating_point") and dtype.is_floating_point:
-            idtype = dtype
-        else:
-            idtype = torch.float32
-        return comfy.lora.calculate_weight(patches, w, self.key, intermediate_dtype=idtype)
-
-    __call__._hswq_int8_lora_dtype = True
-    LowVramPatch.__call__ = __call__
-    return True
-
-
-def _get_baked_key_set(model) -> set:
-    s = getattr(model, "_hswq_int8_baked_keys", None)
-    if s is None:
-        s = set()
-        model._hswq_int8_baked_keys = s
-    return s
-
-
-def _maybe_invalidate_baked_keys(patcher) -> None:
-    """If patches_uuid changed (new LoRA), allow those keys to be baked again."""
-    model = patcher.model
-    baked_uuid = getattr(model, "_hswq_int8_baked_uuid", None)
-    cur = getattr(patcher, "patches_uuid", None)
-    if baked_uuid is None or cur is None:
-        return
-    if baked_uuid != cur and patcher.patches:
-        _get_baked_key_set(model).clear()
-        model._hswq_int8_baked_uuid = None
-
-
-def _strip_lowvram_for_baked_keys(patcher) -> int:
-    """Dynamic.load re-attaches LowVramPatch; clear it for already-baked keys.
-
-    Shared modules keep their VBAR ``_v`` across loads. Re-attaching LoRA on
-    top of baked INT8 weights would double-apply; clearing lowvram avoids that.
-    """
-    _maybe_invalidate_baked_keys(patcher)
-    baked = getattr(patcher.model, "_hswq_int8_baked_keys", None)
-    if not baked:
-        return 0
-    cleared = 0
-    for name, module in patcher.model.named_modules():
-        for param_key in ("weight", "bias"):
-            key = f"{name}.{param_key}"
-            if key not in baked:
-                continue
-            attr = param_key + "_lowvram_function"
-            if getattr(module, attr, None) is not None:
-                setattr(module, attr, None)
-                cleared += 1
-            # Drop from this patcher's dict so later loads do not re-attach
-            if key in patcher.patches:
-                try:
-                    del patcher.patches[key]
-                except KeyError:
-                    pass
-    return cleared
-
-
-def _bake_int8_patches_on_dynamic_patcher(patcher, device_to) -> int:
-    """Bake LoRA into INT8 modules after ModelPatcherDynamic.load.
-
-    Dynamic VRAM attaches LowVramPatch on weight_lowvram_function and asserts
-    force_patch_weights=False. For comfy_quant INT8 that path often leaves
-    LoRA attached in the patcher dict but visually inert (keys count OK,
-    bake logs absent). We bake via convert_weight/set_weight (requant).
-
-    Critical VBAR rule (2nd-gen FaceDetailer OOM):
-      ModelVBAR.alloc is a bump allocator (offset only grows). Deleting
-      module._v after bake makes the next load call alloc() again → VBAR OOM.
-      Keep ``_v``. Clear LowVramPatch, bake, then pop patches + drop the
-      pre-bake backup entry so restore_loaded_backups does not undo bake.
-    """
-    if not getattr(patcher, "patches", None):
-        return 0
-    try:
-        import comfy.model_patcher as mp
-        from comfy.quant_ops import QuantizedTensor
-    except ImportError:
-        return 0
-
-    _maybe_invalidate_baked_keys(patcher)
-    already = _get_baked_key_set(patcher.model)
-    baked = 0
-    for name, module in patcher.model.named_modules():
-        keys_to_bake = []
-        for param_key in ("weight", "bias"):
-            key = f"{name}.{param_key}"
-            if key not in patcher.patches:
-                continue
-            if key in already:
-                # Already baked under this patches_uuid; clear re-attached LowVramPatch
-                attr = param_key + "_lowvram_function"
-                if getattr(module, attr, None) is not None:
-                    setattr(module, attr, None)
-                try:
-                    del patcher.patches[key]
-                except KeyError:
-                    pass
-                continue
-            weight, set_func, convert_func = mp.get_key_weight(patcher.model, key)
-            if weight is None:
-                continue
-            weight_inner = weight.data if hasattr(weight, "data") else weight
-            is_qt = isinstance(weight_inner, QuantizedTensor)
-            if not is_qt:
-                continue
-            # Bake when requant hooks exist (Linear/Conv INT8), or QT without
-            # set_func would still be broken — skip those and log below.
-            if set_func is None:
-                _console(
-                    f"[HSWQ INT8 LoRA] WARN cannot bake {key}: "
-                    "QuantizedTensor but no set_weight (int8_round risk)"
-                )
-                continue
-            keys_to_bake.append((param_key, key))
-
-        if not keys_to_bake:
-            continue
-
-        # Clear LowVramPatch so bake uses Parameter + set_weight, not lazy patch.
-        # Do NOT unpin/delete module._v — that causes 2nd-load VBAR OOM.
-        for param_key, _key in keys_to_bake:
-            if hasattr(module, param_key + "_lowvram_function"):
-                setattr(module, param_key + "_lowvram_function", None)
-        if hasattr(module, "_v_signature"):
-            module._v_signature = None
-
-        for _param_key, key in keys_to_bake:
-            patcher.patch_weight_to_device(key, device_to=device_to)
-            # Drop pre-bake backup so the next Dynamic.load restore keeps baked weights
-            if key in patcher.backup:
-                try:
-                    del patcher.backup[key]
-                except KeyError:
-                    pass
-            try:
-                del patcher.patches[key]
-            except KeyError:
-                pass
-            already.add(key)
-            baked += 1
-
-    if baked > 0:
-        patcher.model._hswq_int8_baked_uuid = getattr(patcher, "patches_uuid", None)
-
-    return baked
-
-
-_LORA_HOOK_OWNER = "sd15_int8"
-
-
-def _patch_model_patcher_dynamic_int8_lora_bake() -> bool:
-    """After ModelPatcherDynamic.load, bake INT8 LoRA via set_weight."""
-    try:
-        import comfy.model_patcher as mp
-    except ImportError:
-        return False
-
-    Dynamic = getattr(mp, "ModelPatcherDynamic", None)
-    if Dynamic is None:
-        return False
-    original = getattr(Dynamic, "load", None)
-    if original is None:
-        return False
-    _DYN_VER = 8
-    if (
-        getattr(original, "_hswq_int8_lora_bake_ver", 0) >= _DYN_VER
-        and getattr(original, "_hswq_owner", None) == _LORA_HOOK_OWNER
-    ):
-        return True
-    true_orig = getattr(original, "_hswq_orig_dynamic_load", original)
-
-    def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, dirty=False):
-        result = true_orig(
-            self,
-            device_to=device_to,
-            lowvram_model_memory=lowvram_model_memory,
-            force_patch_weights=force_patch_weights,
-            full_load=full_load,
-            dirty=dirty,
-        )
-        # INT8 LoRA bake only — skip for Nunchaku / FP8 / plain bf16 Dynamic loads.
-        if not _model_has_int8_quantized_weights(self.model) and not getattr(
-            self.model, "_hswq_int8_baked_keys", None
-        ):
-            return result
-        # Load re-attaches LowVramPatch for any keys still in patches / clones
-        _strip_lowvram_for_baked_keys(self)
-        if self.patches:
-            n = _bake_int8_patches_on_dynamic_patcher(self, device_to=device_to)
-            if n > 0 or _lora_attach_history or (_lora_attach_last.get("mapped_keys") or 0) > 0:
-                dump_int8_lora_bake_stats(force=True)
-        elif _lora_attach_history or (_lora_attach_last.get("mapped_keys") or 0) > 0:
-            # Patches already consumed by a prior bake; still emit Status once if needed
-            dump_int8_lora_bake_stats(force=False)
-        return result
-
-    load._hswq_int8_lora_bake = True
-    load._hswq_int8_lora_bake_ver = _DYN_VER
-    load._hswq_owner = _LORA_HOOK_OWNER
-    load._hswq_orig_dynamic_load = true_orig
-    Dynamic.load = load
-    return True
-
-
-def _patch_model_patcher_lora_logs() -> bool:
-    """Log whether LoRA bake uses set_weight (requant) or int8_round fallback."""
-    try:
-        import comfy.model_patcher as mp
-    except ImportError:
-        return False
-
-    original = getattr(mp.ModelPatcher, "patch_weight_to_device", None)
-    if original is None:
-        return False
-    if (
-        getattr(original, "_hswq_int8_lora_log", False)
-        and getattr(original, "_hswq_owner", None) == _LORA_HOOK_OWNER
-    ):
-        return True
-    true_orig = getattr(original, "_hswq_orig_patch_weight_to_device", original)
-
-    def patch_weight_to_device_logged(self, key, device_to=None, inplace_update=False, return_weight=False, force_cast=False):
-        global _lora_patcher_logs
-        weight, set_func, convert_func = mp.get_key_weight(self.model, key)
-        if key in self.patches:
-            _lora_patcher_stats["calls"] += 1
-            if set_func is not None:
-                _lora_patcher_stats["with_set_func"] += 1
-            else:
-                _lora_patcher_stats["without_set_func"] += 1
-            if convert_func is not None:
-                _lora_patcher_stats["with_convert_func"] += 1
-
-            path = "requant" if set_func is not None else "int8_round"
-            _lora_bake_by_key[key] = path
-            if _lora_patcher_logs < _LORA_PATCHER_LOG_MAX:
-                _lora_patcher_logs += 1
-                wdtype = getattr(weight, "dtype", None)
-                warn = ""
-                if set_func is None and wdtype is not None and str(wdtype) in ("torch.int8", "int8"):
-                    warn = "  << BROKEN for INT8 (LoRA delta will be destroyed)"
-                owners = [
-                    e["lora_name"]
-                    for e in _lora_attach_history
-                    if key in (e.get("applied_unet_keys") or [])
-                ]
-                owner_s = ",".join(owners[:3]) if owners else "-"
-                if len(owners) > 3:
-                    owner_s += f"+{len(owners) - 3}"
-                _console(
-                    f"[HSWQ INT8 LoRA] bake #{_lora_patcher_logs}: key={key} "
-                    f"path={path} lora={owner_s} weight_dtype={wdtype} "
-                    f"convert={'yes' if convert_func else 'no'} "
-                    f"set={'yes' if set_func else 'no'}{warn}"
-                )
-            # After stacked UNet keys are baked, dump per-LoRA summary once
-            target = sum(int(e.get("applied_unet") or 0) for e in _lora_attach_history)
-            if target <= 0:
-                target = int(_lora_attach_last.get("applied_unet") or 0)
-            # Unique baked keys may be less than sum (shared keys across LoRAs)
-            unique_target = len(
-                {
-                    k
-                    for e in _lora_attach_history
-                    for k in (e.get("applied_unet_keys") or [])
-                }
-            ) or target
-            if (
-                unique_target > 0
-                and _lora_patcher_stats["calls"] >= unique_target
-                and not getattr(dump_int8_lora_bake_stats, "_dumped_this_load", False)
-            ):
-                # Do NOT set the flag before dump (that made dump a no-op).
-                dump_int8_lora_bake_stats(force=False)
-
-
-        return true_orig(
-            self,
-            key,
-            device_to=device_to,
-            inplace_update=inplace_update,
-            return_weight=return_weight,
-            force_cast=force_cast,
-        )
-
-    patch_weight_to_device_logged._hswq_int8_lora_log = True
-    patch_weight_to_device_logged._hswq_owner = _LORA_HOOK_OWNER
-    patch_weight_to_device_logged._hswq_orig_patch_weight_to_device = true_orig
-    mp.ModelPatcher.patch_weight_to_device = patch_weight_to_device_logged
-    return True
-
-
-def _per_lora_bake_verdict(entry: dict) -> tuple[str, int, int, int]:
-    """Return (verdict, requant, int8_round, not_baked) for one LoRA attach entry."""
-    unet_keys = entry.get("applied_unet_keys") or []
-    clip_n = int(entry.get("applied_clip") or 0)
-    unet_n = int(entry.get("applied_unet") or 0)
-    if unet_n == 0 and clip_n > 0:
-        return ("N/A_CLIP_only", 0, 0, 0)
-    if unet_n == 0:
-        return ("SKIP_no_keys", 0, 0, 0)
-    requant = 0
-    int8_round = 0
-    not_baked = 0
-    for k in unet_keys:
-        path = _lora_bake_by_key.get(k)
-        if path == "requant":
-            requant += 1
-        elif path == "int8_round":
-            int8_round += 1
-        else:
-            not_baked += 1
-    if int8_round > 0:
-        return ("BROKEN_int8_round", requant, int8_round, not_baked)
-    if requant == 0 and not_baked == unet_n:
-        return ("WARN_not_baked_yet", requant, int8_round, not_baked)
-    if requant > 0 and int8_round == 0:
-        return ("OK_requant", requant, int8_round, not_baked)
-    return ("PARTIAL", requant, int8_round, not_baked)
-
-
-def dump_int8_lora_bake_stats(force: bool = False) -> None:
-    """Full Status dump: lora_name / applied_keys / skipped_keys (+ bake if any)."""
-    if not force and getattr(dump_int8_lora_bake_stats, "_dumped_this_load", False):
-        return
-    dump_int8_lora_bake_stats._dumped_this_load = True
-
-    history = list(_lora_attach_history) if _lora_attach_history else []
-    if not history and (_lora_attach_last.get("mapped_keys") or 0) > 0:
-        history = [dict(_lora_attach_last)]
-
-    n = len(history)
-    _lora_line(f"[HSWQ LoRA Status] ===== bake summary ({n} slot(s)) =====")
-    if not history:
-        _lora_line(
-            "[HSWQ LoRA Status] Slot -: | lora_name='(none)' | applied_keys=0 | skipped_keys=0 | → SKIPPED ✗"
-        )
-    ok_n = 0
-    for i, a in enumerate(history, 1):
-        line = _format_lora_slot_line(i, a, include_bake=True)
-        _lora_line(line)
-        verdict, _rq, _ir, _nb = _per_lora_bake_verdict(a)
-        if verdict in ("OK_requant", "N/A_CLIP_only") or _slot_applied_count(a) > 0:
-            if verdict != "BROKEN_int8_round":
-                ok_n += 1
-    _lora_line(
-        f"[HSWQ LoRA Status] Summary: {ok_n}/{n} LoRA(s) with applied keys"
-    )
-
-    s = _lora_patcher_stats
-    if s["calls"] == 0:
-        _lora_line("[HSWQ LoRA Bake] not yet (model not on GPU)")
-        return
-    _lora_line(
-        f"[HSWQ LoRA Bake] total={s['calls']} requant={s['with_set_func']} "
-        f"int8_round={s['without_set_func']} shape_skip={len(_lora_shape_skips)}"
-    )
-    if s["without_set_func"] > 0:
-        _lora_line(
-            "[HSWQ LoRA Bake] WARNING: int8_round used — those layers are broken"
-        )
-    else:
-        _lora_line("[HSWQ LoRA Bake] path OK (all requant)")
-    if _lora_shape_skips:
-        for name, key, reason in _lora_shape_skips[:_LORA_SKIP_PRINT_MAX]:
-            _lora_line(
-                f"[HSWQ LoRA Bake] shape_skip | '{name}' | {key} | {reason}"
-            )
-
-
-def _patch_lora_loader_name_context() -> bool:
-    """Capture name from nodes.LoraLoader when any node calls it."""
-    try:
-        import nodes as nodes_mod
-    except ImportError:
-        return False
-
-    LoraLoader = getattr(nodes_mod, "LoraLoader", None)
-    if LoraLoader is None:
-        return False
-    original = getattr(LoraLoader, "load_lora", None)
-    if original is None:
-        return False
-    _NAME_VER = 6
-    if (
-        getattr(original, "_hswq_lora_name_ctx_ver", 0) >= _NAME_VER
-        and getattr(original, "_hswq_owner", None) == _LORA_HOOK_OWNER
-    ):
-        return True
-    true_orig = getattr(original, "_hswq_orig_load_lora", original)
-
-    def load_lora(self, model, clip, lora_name, strength_model, strength_clip):
-        global _current_lora_name, _current_lora_strength_model, _current_lora_strength_clip
-        prev = (
-            _current_lora_name,
-            _current_lora_strength_model,
-            _current_lora_strength_clip,
-        )
-        _set_current_lora_name(lora_name, strength_model, strength_clip)
-        try:
-            return true_orig(self, model, clip, lora_name, strength_model, strength_clip)
-        finally:
-            (
-                _current_lora_name,
-                _current_lora_strength_model,
-                _current_lora_strength_clip,
-            ) = prev
-
-    load_lora._hswq_lora_name_ctx = True
-    load_lora._hswq_lora_name_ctx_ver = _NAME_VER
-    load_lora._hswq_owner = _LORA_HOOK_OWNER
-    load_lora._hswq_orig_load_lora = true_orig
-    LoraLoader.load_lora = load_lora
-    return True
-
-
-def _patch_loras_folder_path_name() -> bool:
-    """Any loader that resolves folder_paths 'loras' → capture filename."""
-    try:
-        import folder_paths
-    except ImportError:
-        return False
-
-    _PATH_VER = 3
-    ok = False
-
-    for fname in ("get_full_path", "get_full_path_or_raise"):
-        original = getattr(folder_paths, fname, None)
-        if original is None:
-            continue
-        if (
-            getattr(original, "_hswq_lora_path_name_ver", 0) >= _PATH_VER
-            and getattr(original, "_hswq_owner", None) == _LORA_HOOK_OWNER
-        ):
-            ok = True
-            continue
-        true_orig = getattr(original, "_hswq_orig_get_full_path", original)
-
-        def _make(orig):
-            def wrapped(folder_name, filename):
-                if folder_name == "loras":
-                    _set_current_lora_name(filename)
-                return orig(folder_name, filename)
-
-            wrapped._hswq_lora_path_name_ver = _PATH_VER
-            wrapped._hswq_owner = _LORA_HOOK_OWNER
-            wrapped._hswq_orig_get_full_path = orig
-            return wrapped
-
-        setattr(folder_paths, fname, _make(true_orig))
-        ok = True
-    return ok
-
-
-def _patch_load_torch_file_lora_name() -> bool:
-    """Any loader that load_torch_file(lora_path) → capture basename."""
-    try:
-        import comfy.utils as utils_mod
-    except ImportError:
-        return False
-    original = getattr(utils_mod, "load_torch_file", None)
-    if original is None:
-        return False
-    _TORCH_VER = 1
-    if (
-        getattr(original, "_hswq_lora_torch_name_ver", 0) >= _TORCH_VER
-        and getattr(original, "_hswq_owner", None) == _LORA_HOOK_OWNER
-    ):
-        return True
-    true_orig = getattr(original, "_hswq_orig_load_torch_file", original)
-
-    def load_torch_file(ckpt, *args, **kwargs):
-        if isinstance(ckpt, (str, os.PathLike)):
-            p = str(ckpt)
-            if _path_is_under_loras_dir(p):
-                _set_current_lora_name(p)
-        return true_orig(ckpt, *args, **kwargs)
-
-    load_torch_file._hswq_lora_torch_name_ver = _TORCH_VER
-    load_torch_file._hswq_owner = _LORA_HOOK_OWNER
-    load_torch_file._hswq_orig_load_torch_file = true_orig
-    utils_mod.load_torch_file = load_torch_file
-    return True
-
-
-def _patch_load_lora_key_counts() -> bool:
-    """Wrap load_lora + load_lora_for_models for applied/skipped key counts."""
-    try:
-        import comfy.lora as lora_mod
-        import comfy.sd as sd_mod
-        import comfy.weight_adapter as weight_adapter
-    except ImportError:
-        return False
-
-    orig_load_lora = getattr(lora_mod, "load_lora", None)
-    orig_for_models = getattr(sd_mod, "load_lora_for_models", None)
-    if orig_load_lora is None or orig_for_models is None:
-        return False
-
-    _KEY_VER = 6
-    if (
-        getattr(orig_for_models, "_hswq_lora_key_count_ver", 0) >= _KEY_VER
-        and getattr(orig_for_models, "_hswq_owner", None) == _LORA_HOOK_OWNER
-    ):
-        _patch_lora_loader_name_context()
-        _patch_loras_folder_path_name()
-        _patch_load_torch_file_lora_name()
-        return True
-
-    if getattr(orig_for_models, "_hswq_lora_key_count", False):
-        orig_for_models = getattr(
-            orig_for_models, "_hswq_orig_for_models", orig_for_models
-        )
-    if getattr(orig_load_lora, "_hswq_lora_key_count", False):
-        orig_load_lora = getattr(orig_load_lora, "_hswq_orig_load_lora", orig_load_lora)
-
-    _ctx = {"patch_dict": {}, "not_mapped": [], "file_keys": 0}
-
-    def load_lora_counted(lora, to_load, log_missing=True):
-        patch_dict = {}
-        loaded_keys = set()
-        for x in to_load:
-            alpha_name = "{}.alpha".format(x)
-            alpha = None
-            if alpha_name in lora.keys():
-                alpha = lora[alpha_name].item()
-                loaded_keys.add(alpha_name)
-
-            dora_scale_name = "{}.dora_scale".format(x)
-            dora_scale = None
-            if dora_scale_name in lora.keys():
-                dora_scale = lora[dora_scale_name]
-                loaded_keys.add(dora_scale_name)
-
-            for adapter_cls in weight_adapter.adapters:
-                adapter = adapter_cls.load(x, lora, alpha, dora_scale, loaded_keys)
-                if adapter is not None:
-                    patch_dict[to_load[x]] = adapter
-                    loaded_keys.update(adapter.loaded_keys)
-                    continue
-
-            w_norm_name = "{}.w_norm".format(x)
-            b_norm_name = "{}.b_norm".format(x)
-            w_norm = lora.get(w_norm_name, None)
-            b_norm = lora.get(b_norm_name, None)
-
-            if w_norm is not None:
-                loaded_keys.add(w_norm_name)
-                patch_dict[to_load[x]] = ("diff", (w_norm,))
-                if b_norm is not None:
-                    loaded_keys.add(b_norm_name)
-                    patch_dict["{}.bias".format(to_load[x][: -len(".weight")])] = (
-                        "diff",
-                        (b_norm,),
-                    )
-
-            diff_name = "{}.diff".format(x)
-            diff_weight = lora.get(diff_name, None)
-            if diff_weight is not None:
-                patch_dict[to_load[x]] = ("diff", (diff_weight,))
-                loaded_keys.add(diff_name)
-
-            diff_bias_name = "{}.diff_b".format(x)
-            diff_bias = lora.get(diff_bias_name, None)
-            if diff_bias is not None:
-                patch_dict["{}.bias".format(to_load[x][: -len(".weight")])] = (
-                    "diff",
-                    (diff_bias,),
-                )
-                loaded_keys.add(diff_bias_name)
-
-            set_weight_name = "{}.set_weight".format(x)
-            set_weight = lora.get(set_weight_name, None)
-            if set_weight is not None:
-                patch_dict[to_load[x]] = ("set", (set_weight,))
-                loaded_keys.add(set_weight_name)
-
-        not_mapped = [x for x in lora.keys() if x not in loaded_keys]
-        _ctx["patch_dict"] = patch_dict
-        _ctx["not_mapped"] = not_mapped
-        _ctx["file_keys"] = len(lora) if hasattr(lora, "keys") else 0
-
-        if log_missing:
-            for x in not_mapped:
-                logging.warning("lora key not loaded: {}".format(x))
-
-        return patch_dict
-
-    def load_lora_for_models_counted(
-        model, clip, lora, strength_model, strength_clip, lora_metadata=None
-    ):
-        new_model, new_clip = orig_for_models(
-            model, clip, lora, strength_model, strength_clip, lora_metadata
-        )
-        loaded = _ctx.get("patch_dict") or {}
-        not_mapped = list(_ctx.get("not_mapped") or [])
-        file_key_count = int(_ctx.get("file_keys") or 0)
-        lora_name = _resolve_lora_name(loaded)
-
-        unet_keys = set(new_model.patches.keys()) if new_model is not None else set()
-        if new_clip is not None and hasattr(new_clip, "patcher"):
-            clip_keys = set(new_clip.patcher.patches.keys())
-        else:
-            clip_keys = set()
-
-        applied_unet_keys = []
-        applied_clip_keys = []
-        mapped_but_not = []
-        add_patches_miss = []
-        for x in loaded:
-            key = x if isinstance(x, str) else x[0]
-            in_u = key in unet_keys
-            in_c = key in clip_keys
-            if in_u:
-                applied_unet_keys.append(key)
-            if in_c:
-                applied_clip_keys.append(key)
-            if not in_u and not in_c:
-                mapped_but_not.append(x)
-                add_patches_miss.append(x)
-
-        applied_unet = len(applied_unet_keys)
-        applied_clip = len(applied_clip_keys)
-
-        entry = {
-            "lora_name": lora_name,
-            "strength_model": strength_model,
-            "strength_clip": strength_clip,
-            "lora_file_keys": file_key_count,
-            "mapped_keys": len(loaded),
-            "applied_unet": applied_unet,
-            "applied_clip": applied_clip,
-            "applied_unet_keys": list(applied_unet_keys),
-            "applied_clip_keys": list(applied_clip_keys),
-            "not_mapped": sorted(str(x) for x in not_mapped),
-            "mapped_but_not_attached": list(mapped_but_not),
-            "add_patches_skipped_unet": list(add_patches_miss),
-        }
-        _lora_attach_last.update(entry)
-        _lora_attach_history.append(dict(entry))
-        _log_lora_slot_attach(entry)
-        return (new_model, new_clip)
-
-    load_lora_counted._hswq_lora_key_count = True
-    load_lora_counted._hswq_owner = _LORA_HOOK_OWNER
-    load_lora_counted._hswq_orig_load_lora = orig_load_lora
-    load_lora_for_models_counted._hswq_lora_key_count = True
-    load_lora_for_models_counted._hswq_lora_key_count_ver = _KEY_VER
-    load_lora_for_models_counted._hswq_owner = _LORA_HOOK_OWNER
-    load_lora_for_models_counted._hswq_orig_for_models = orig_for_models
-    lora_mod.load_lora = load_lora_counted
-    sd_mod.load_lora_for_models = load_lora_for_models_counted
-    _patch_lora_loader_name_context()
-    _patch_loras_folder_path_name()
-    _patch_load_torch_file_lora_name()
-    return True
-
-
-def _patch_kitchen_convrot_float32_act_rotate() -> bool:
-    """Force kitchen INT8 ConvRot online act rotation to float32 matmul.
-
-    Offline W@H^T uses float32 H. bf16 ``x @ H`` alone adds ~1e-2 MSE/layer and
-    compounds across UNet Linears into latent SSIM collapse. Also disable CUDA
-    fused ConvRot kernels so rotation goes through the patched Python path.
-    """
-    import importlib
-
-    import torch
-
-    try:
-        iu = importlib.import_module("comfy_kitchen.tensor.int8_utils")
-    except Exception as e:
-        logger.warning("[HSWQ INT8] kitchen int8_utils not found: %s", e)
-        return False
-
-    # Measured (25 steps x 6 seeds, one process, fused kernel OFF in both arms):
-    #   fp32 rotate (previous) : INT8 2.43 it/s, ratio vs FP16 1.069x, cos 0.95472
-    #   pooled bf16 rotate     : INT8 2.90 it/s, ratio vs FP16 0.894x, cos 0.95867
-    # Isolated rotate cost over the real SDXL INT8 layer mix (M=4096):
-    #   pooled fp32 257.3 ms | pooled bf16 52.5 ms | bmm 540.3 | allocating 166.5
-    # Hadamard entries are +-2^-4 (exact in fp16/bf16); the INT8 activation codes
-    # differ from the fp32-rotate result by 0.00011% on average (measured).
-    _ROT_POOL_HSWQ: dict = {}
-
-    def _rotate_activation_hswq(x, h, group_size: int):
-        orig_shape = x.shape
-        features = orig_shape[-1]
-        if features % group_size != 0:
-            raise ValueError(f"features {features} not divisible by group_size {group_size}")
-        n_groups = features // group_size
-        x_grouped = x.reshape(-1, n_groups, group_size)
-        if h.dtype != x_grouped.dtype or h.device != x_grouped.device:
-            h = h.to(dtype=x_grouped.dtype, device=x_grouped.device)
-        if _SD15_IN_GRAPH_CAPTURE or torch.cuda.is_current_stream_capturing():
-            return (x_grouped @ h).reshape(orig_shape)
-        key = (tuple(x_grouped.shape), x_grouped.dtype, str(x_grouped.device))
-        out = _ROT_POOL_HSWQ.get(key)
-        if out is None or out.is_inference():
-            with torch.inference_mode(False):
-                out = torch.empty_like(x_grouped)
-            _ROT_POOL_HSWQ[key] = out
-        torch.matmul(x_grouped, h, out=out)
-        return out.reshape(orig_shape)
-
-    iu._rotate_activation = _rotate_activation_hswq
-
-    # Hadamard stays at its natural construction: entries are +-1/sqrt(n) and for
-    # n=256 that is +-2^-4, which is exactly representable in fp16 and bf16, so no
-    # float32 forcing is required for the online rotate.
-
-    rebound = ["comfy_kitchen.tensor.int8_utils"]
-    for modname in (
-        "comfy_kitchen.backends.eager.quantization",
-        "comfy_kitchen.backends.triton.quantization",
-        "comfy_kitchen.backends.cuda",
-        "comfy_kitchen.backends.eager.convrot_w4a4",
-    ):
-        try:
-            m = importlib.import_module(modname)
-        except Exception:
-            continue
-        if hasattr(m, "_rotate_activation"):
-            m._rotate_activation = _rotate_activation_hswq
-            rebound.append(modname)
-
-    # CUDA fused ConvRot kernels: KEPT ON for gs256 Linears (SD1.5 branch).
-    # Controlled A/B (FP16 and INT8 resident, interleaved 3-step reps at
-    # 1024x1024, medians): fused OFF ratio INT8/FP16 = 1.211, fused ON = 1.126.
-    # The kitchen fused quantizer (rotate+rowwise quant in one kernel, fp32
-    # accumulation) also removes the fp16 activation round-trip the pooled
-    # Python rotate pays per gs256 Linear. gs64 Linears and the injected
-    # Conv2d stay on the pooled bf16 rotate (kitchen fused kernel is
-    # group_size-256-only; verified: 'convrot64 fused kernel only supports
-    # group_size 256', hard RuntimeError).
-    # The SDXL/Krea2 vendored copies keep fused OFF (their own measured
-    # settings); this divergence is deliberate and documented.
-    _console(
-        "[HSWQ INT8] kitchen ConvRot act-rotate → pooled bf16 fallback "
-        f"(rebound={','.join(rebound)}; CUDA fused gs256 kept ON for SD1.5)"
-    )
-    return True
-
-
-def _patch_sd15_cudagraph_executor() -> bool:
-    try:
-        import comfy.sd as _sd
-    except ImportError:
-        return False
-
-    def _maybe_arm(model):
-        if _SD15_GRAPH_ARM_DISABLED:
-            # Explicit opt-out for measuring contexts only (none in this repo
-            # currently sets it). The SD1.5 graph executor is production
-            # runtime and is also armed inside the trajectory bench.
-            return model
-        if model is not None and (
-            getattr(_int8_quant_conv_tls, "active", False)
-            or _model_has_int8_quantized_weights(model)
-        ):
-            try:
-                _arm_sd15_cudagraph(model)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[HSWQ INT8][SD1.5 graph] arm failed: %s", exc)
-        return model
-
-    # Path A: load_diffusion_model (UNet-file loaders) returns a ModelPatcher.
-    orig_ldm = getattr(_sd, "load_diffusion_model", None)
-    if orig_ldm is not None and not getattr(orig_ldm, "_hswq_sd15_graph_wrapped", False):
-        def load_diffusion_model_sd15(unet_path, model_options={}, disable_dynamic=False):
-            return _maybe_arm(
-                orig_ldm(unet_path, model_options=model_options, disable_dynamic=disable_dynamic)
-            )
-
-        load_diffusion_model_sd15._hswq_sd15_graph_wrapped = True
-        _sd.load_diffusion_model = load_diffusion_model_sd15
-
-    # Path B: load_checkpoint_guess_config (full-checkpoint loaders) returns
-    # (model, clip, vae, ...); the bench and Load Checkpoint both use it.
-    orig_lcgc = getattr(_sd, "load_checkpoint_guess_config", None)
-    if orig_lcgc is not None and not getattr(orig_lcgc, "_hswq_sd15_graph_wrapped", False):
-        def load_checkpoint_guess_config_sd15(*args, **kwargs):
-            out = orig_lcgc(*args, **kwargs)
-            try:
-                out = list(out)
-                out[0] = _maybe_arm(out[0])
-                out = tuple(out)
-            except Exception:
-                pass
-            return out
-
-        load_checkpoint_guess_config_sd15._hswq_sd15_graph_wrapped = True
-        _sd.load_checkpoint_guess_config = load_checkpoint_guess_config_sd15
-
-    return True
 
 
 def _sd15_is_sd15_unet(model) -> bool:
@@ -2732,191 +1457,194 @@ def _arm_sd15_cudagraph(model) -> bool:
 
 
 def apply_comfy_quant_int8_patches() -> bool:
-    """Install INT8 comfy_quant patches once. Returns True if applied (or already applied)."""
+    """Isolated SD1.5 mode: performs NO global monkey-patching.
+
+    Kept for compatibility with callers that invoke this name before loading.
+    All SD1.5 behaviour comes from ``build_sd15_custom_operations`` and
+    ``attach_sd15_model_patcher`` on the loaded model instance only.
+    """
     global _PATCHES_APPLIED
-    ok_keys = _patch_load_lora_key_counts()
-    ok_name = _patch_lora_loader_name_context()
-    ok_path = _patch_loras_folder_path_name()
-    ok_torch = _patch_load_torch_file_lora_name()
-    ok_lowvram = _patch_lowvram_patch_float_intermediate()
-    ok_dyn_bake = _patch_model_patcher_dynamic_int8_lora_bake()
-    ok_lora_log = _patch_model_patcher_lora_logs()
-    ok_sd15_graph = _patch_sd15_cudagraph_executor()
-    # Kitchen float32 rotate must run even if ops patches were applied earlier
-    # in-process (bench / loader re-entry).
-    ok_kitchen_f32 = False
-    if not getattr(apply_comfy_quant_int8_patches, "_kitchen_f32_done", False):
-        ok_kitchen_f32 = _patch_kitchen_convrot_float32_act_rotate()
-        apply_comfy_quant_int8_patches._kitchen_f32_done = bool(ok_kitchen_f32)
-    if _PATCHES_APPLIED:
-        return True
-    ok_utils = _patch_convert_old_quants()
-    ok_ops = _patch_ops_decode_and_conv()
-    if ok_ops:
-        _PATCHES_APPLIED = True
-        _console(
-            "[HSWQ INT8] comfy_quant patches applied "
-            f"(Conv2d quant load + decode + ConvRot-safe 4D"
-            f"{' + convert_old_quants' if ok_utils else ''}"
-            f"{' + LoRA bake logs' if ok_lora_log else ''}"
-            f"{' + LoRA key counts' if ok_keys else ''}"
-            f"{' + LoRA name' if ok_name or ok_path or ok_torch else ''}"
-            f"{' + LowVramPatch float dtype' if ok_lowvram else ''}"
-            f"{' + Dynamic INT8 LoRA bake' if ok_dyn_bake else ''}"
-            f"{' + SD1.5 CUDA-graph executor' if ok_sd15_graph else ''}"
-            f"{' + kitchen float32 ConvRot rotate' if ok_kitchen_f32 else ''})"
-        )
-        return True
-    logger.warning(
-        "[HSWQ INT8] Failed to apply comfy_quant patches (ops=%s utils=%s)",
-        ok_ops,
-        ok_utils,
-    )
-    return False
-
-
-def load_unet_hswq_weight_dtype(unet_name, weight_dtype):
-    import logging
-    import torch
-    import folder_paths
-    import comfy.sd
-
-    # INT8 Conv2d + comfy_quant decode patches only when loading INT8.
-    # Do not apply for FP8 / default weight_dtype (those stay on original path).
-    unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
-    is_int8 = weight_dtype == "int8_tensorwise" or checkpoint_looks_like_comfy_quant_int8(unet_path)
-
-    if is_int8:
-        apply_comfy_quant_int8_patches()
-        model_options = {}
-        reset_int8_lora_log_counters()
-        logging.info("[HSWQ INT8] Loading UNet via MixedPrecisionOps (int8_tensorwise / comfy_quant)")
-        print(f"[HSWQ INT8] Loading UNet: {unet_name}", flush=True)
-        with _int8_quant_conv_scope():
-            model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
-        summarize_int8_lora_capability(model)
-    else:
-        model_options = {}
-        if weight_dtype == "fp8_e4m3fn":
-            model_options["dtype"] = torch.float8_e4m3fn
-        elif weight_dtype == "fp8_e4m3fn_fast":
-            model_options["dtype"] = torch.float8_e4m3fn
-            model_options["fp8_optimizations"] = True
-        elif weight_dtype == "fp8_e5m2":
-            model_options["dtype"] = torch.float8_e5m2
-        model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
-
-    return (model,)
-
-
-def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None):
-    import sys
-    import torch
-    import folder_paths
-    import comfy.sd
-
-    pkg = sys.modules[__name__.rsplit(".", 2)[0]]
-    get_current_device = pkg.get_current_device
-    set_current_device = pkg.set_current_device
-    sdxl_logger = pkg.sdxl_logger
-
-    original_device = get_current_device()
-    if device is not None:
-        set_current_device(device)
-    try:
-        # INT8 Conv2d + comfy_quant decode only when checkpoint is INT8.
-        ckpt_path = folder_paths.get_full_path_or_raise("checkpoints", ckpt_name)
-        # Auto-detect native comfy_quant INT8; do not force float8 dtype over int8 weights.
-        is_int8 = weight_dtype == "int8_tensorwise" or checkpoint_looks_like_comfy_quant_int8(ckpt_path)
-
-        model_options = {}
-        if is_int8:
-            apply_comfy_quant_int8_patches()
-            reset_int8_lora_log_counters()
-            sdxl_logger.info(
-                "[SDXL INT8] Loading checkpoint via MixedPrecisionOps "
-                "(int8_tensorwise / comfy_quant): %s",
-                ckpt_name,
-            )
-            with _int8_quant_conv_scope():
-                out = comfy.sd.load_checkpoint_guess_config(
-                    ckpt_path,
-                    output_vae=False,
-                    output_clip=True,
-                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
-                    model_options=model_options,
-                )
-            model, clip, _v = out[:3]
-            summarize_int8_lora_capability(model)
-            return (model, clip)
-
-        if weight_dtype == "fp8_e4m3fn":
-            model_options["dtype"] = torch.float8_e4m3fn
-        elif weight_dtype == "fp8_e4m3fn_fast":
-            model_options["dtype"] = torch.float8_e4m3fn
-            model_options["fp8_optimizations"] = True
-        elif weight_dtype == "fp8_e5m2":
-            model_options["dtype"] = torch.float8_e5m2
-
-        out = comfy.sd.load_checkpoint_guess_config(
-            ckpt_path,
-            output_vae=False,
-            output_clip=True,
-            embedding_directory=folder_paths.get_folder_paths("embeddings"),
-            model_options=model_options,
-        )
-        model, clip, _v = out[:3]
-        return (model, clip)
-    finally:
-        set_current_device(original_device)
-
-
-def install_int8_option_dispatch(node_class_mappings) -> bool:
-    if not isinstance(node_class_mappings, dict):
-        return False
-
-    # Do NOT apply INT8 patches at node registration / import.
-    # Patches install only inside load_unet_hswq_weight_dtype /
-    # load_checkpoint_sdxl_hswq_weight_dtype when INT8 is actually loaded.
-
-    _FP8_WEIGHT_DTYPES = frozenset({"fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"})
-
-    unet_cls = node_class_mappings.get("HSWQFP8E4M3UNetLoader")
-    if unet_cls is not None:
-        _orig_load_unet = unet_cls.load_unet
-
-        def load_unet(self, unet_name, weight_dtype):
-            # Explicit FP8 choices stay on the original FP loader body — never INT8 helper.
-            if weight_dtype in _FP8_WEIGHT_DTYPES:
-                return _orig_load_unet(self, unet_name, weight_dtype)
-            if weight_dtype == "int8_tensorwise":
-                return load_unet_hswq_weight_dtype(unet_name, weight_dtype)
-            # default: auto-detect INT8 checkpoints only; otherwise original FP path.
-            import folder_paths
-
-            unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
-            if checkpoint_looks_like_comfy_quant_int8(unet_path):
-                return load_unet_hswq_weight_dtype(unet_name, weight_dtype)
-            return _orig_load_unet(self, unet_name, weight_dtype)
-
-        unet_cls.load_unet = load_unet
-
-    sdxl_cls = node_class_mappings.get("NunchakuUssoewwinCheckpointLoaderSDXL")
-    if sdxl_cls is not None:
-        _orig_load_checkpoint = sdxl_cls.load_checkpoint
-
-        def load_checkpoint(self, ckpt_name, weight_dtype, device=None):
-            if weight_dtype in _FP8_WEIGHT_DTYPES:
-                return _orig_load_checkpoint(self, ckpt_name, weight_dtype, device)
-            if weight_dtype == "int8_tensorwise":
-                return load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device)
-            import folder_paths
-
-            ckpt_path = folder_paths.get_full_path_or_raise("checkpoints", ckpt_name)
-            if checkpoint_looks_like_comfy_quant_int8(ckpt_path):
-                return load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device)
-            return _orig_load_checkpoint(self, ckpt_name, weight_dtype, device)
-
-        sdxl_cls.load_checkpoint = load_checkpoint
-
+    _PATCHES_APPLIED = True
     return True
+
+
+def _unwrap_comfy_ops_fn(fn, expected_name=None):
+    """Peel monkey-patch wrapper layers and return the comfy/ops.py function."""
+    import inspect
+
+    ops_path = None
+    try:
+        import comfy.ops as _ops_mod
+        ops_path = os.path.normcase(os.path.abspath(_ops_mod.__file__))
+    except Exception:
+        pass
+
+    def _is_core(f):
+        if not callable(f):
+            return False
+        try:
+            fpath = inspect.getsourcefile(f)
+        except Exception:
+            fpath = None
+        return bool(fpath and ops_path and os.path.normcase(os.path.abspath(fpath)) == ops_path)
+
+    seen = set()
+    cur = fn
+    for _ in range(25):
+        if _is_core(cur) and (
+            expected_name is None or getattr(cur, "__name__", "") == expected_name
+        ):
+            return cur
+        if id(cur) in seen:
+            break
+        seen.add(id(cur))
+
+        candidates = []
+        for attr in ("__wrapped__", "_hswq_orig_mixed_precision_ops", "_hswq_orig_dynamic_load"):
+            nxt = getattr(cur, attr, None)
+            if callable(nxt) and nxt is not cur:
+                candidates.append(nxt)
+        for cell in (getattr(cur, "__closure__", None) or ()):
+            try:
+                v = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(v) and v is not cur:
+                candidates.append(v)
+
+        nxt_fn = None
+        for c in candidates:
+            if _is_core(c):
+                nxt_fn = c
+                break
+        if nxt_fn is None:
+            for c in candidates:
+                if id(c) not in seen:
+                    nxt_fn = c
+                    break
+        if nxt_fn is None:
+            break
+        cur = nxt_fn
+    return fn
+
+
+def build_sd15_custom_operations(compute_dtype=None):
+    """Build a fresh MixedPrecisionOps class carrying the SD1.5 INT8 Conv2d.
+
+    The returned class is created fresh by comfy.ops.mixed_precision_ops and only
+    this class object gets ``.Conv2d`` assigned. No global module is modified.
+    """
+    import types as _types
+    import torch
+    import comfy.ops as ops_module
+
+    core_mpo = _unwrap_comfy_ops_fn(ops_module.mixed_precision_ops, "mixed_precision_ops")
+    core_load_q = _unwrap_comfy_ops_fn(ops_module._load_quantized_module, "_load_quantized_module")
+
+    disabled = set()
+    mp_ops = core_mpo(
+        quant_config={"mixed_ops": True},
+        compute_dtype=compute_dtype,
+        full_precision_mm=False,
+        disabled=disabled,
+    )
+
+    ops_ns = _types.SimpleNamespace(
+        CastWeightBiasOp=ops_module.CastWeightBiasOp,
+        QuantizedTensor=ops_module.QuantizedTensor,
+        cast_bias_weight=ops_module.cast_bias_weight,
+        uncast_bias_weight=ops_module.uncast_bias_weight,
+        run_every_op=ops_module.run_every_op,
+        _load_quantized_module=core_load_q,
+        _quantized_weight_state_dict=ops_module._quantized_weight_state_dict,
+        _quantized_apply=ops_module._quantized_apply,
+    )
+    mp_ops.Conv2d = _make_quantized_conv2d(ops_ns, mp_ops, disabled)
+    mp_ops._hswq_sd15_isolated = True
+    return mp_ops
+
+
+def _make_sd15_lowvram_subclass():
+    import comfy.model_patcher as mp
+
+    class _SD15LowVramPatch(mp.LowVramPatch):
+        """LowVramPatch with float intermediate dtype, on SD1.5 instances only."""
+
+        def __call__(self, weight):
+            import torch
+            import comfy.lora as _comfy_lora
+            from comfy.quant_ops import QuantizedTensor
+
+            patches = (
+                self.prepared_patches
+                if self.prepared_patches is not None
+                else self.patches[self.key]
+            )
+            w = weight
+            if isinstance(w, QuantizedTensor):
+                w = w.dequantize()
+            dtype = getattr(w, "dtype", None)
+            if dtype is not None and hasattr(dtype, "is_floating_point") and dtype.is_floating_point:
+                idtype = dtype
+            else:
+                idtype = torch.float32
+            return _comfy_lora.calculate_weight(patches, w, self.key, intermediate_dtype=idtype)
+
+    return _SD15LowVramPatch
+
+
+def _sd15_lowvram_cls():
+    global _SD15_LOWVRAM_CLS
+    if _SD15_LOWVRAM_CLS is None:
+        _SD15_LOWVRAM_CLS = _make_sd15_lowvram_subclass()
+    return _SD15_LOWVRAM_CLS
+
+
+def _rebind_lowvram_instances(model) -> int:
+    """Swap LowVramPatch instances inside this model only (class never edited)."""
+    import comfy.model_patcher as mp
+
+    cls = _sd15_lowvram_cls()
+    swapped = 0
+    for mod in model.modules():
+        for attr in ("weight_function", "bias_function"):
+            lst = getattr(mod, attr, None)
+            if not lst:
+                continue
+            for fn in lst:
+                if isinstance(fn, mp.LowVramPatch) and not isinstance(fn, cls):
+                    try:
+                        fn.__class__ = cls
+                        swapped += 1
+                    except Exception:
+                        pass
+    return swapped
+
+
+class SD15ModelPatcher(_sd15_mp.ModelPatcher):
+    """ModelPatcher subclass bound to SD1.5 models only.
+
+    ``clone()`` preserves ``self.__class__`` so LoRA-created patchers keep this
+    per-model behaviour without touching the shared ModelPatcher class.
+    """
+
+    def load(self, *args, **kwargs):
+        res = super().load(*args, **kwargs)
+        _rebind_lowvram_instances(self.model)
+        return res
+
+    def partially_load(self, *args, **kwargs):
+        res = super().partially_load(*args, **kwargs)
+        _rebind_lowvram_instances(self.model)
+        return res
+
+
+def attach_sd15_model_patcher(model_patcher):
+    """Bind the SD1.5-specific patcher class onto this patcher instance only."""
+    if isinstance(model_patcher, SD15ModelPatcher):
+        return model_patcher
+    try:
+        model_patcher.__class__ = SD15ModelPatcher
+        return model_patcher
+    except Exception as exc:
+        raise RuntimeError(f"SD15ModelPatcher bind failed: {exc}") from exc

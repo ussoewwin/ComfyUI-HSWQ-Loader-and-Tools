@@ -3834,6 +3834,10 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
                 return load_checkpoint_sdxl_hswq_weight_dtype(
                     ckpt_name, weight_dtype, device=device
                 )
+            if weight_dtype == "SD1.5 ConvRot INT8":
+                # Route explicit SD1.5 selection to the isolated SD1.5 loader,
+                # never to the SDXL INT8 helper below.
+                return _orig_load_checkpoint(self, ckpt_name, weight_dtype, device=device, **kwargs)
             import folder_paths
 
             ckpt_path = folder_paths.get_full_path_or_raise("checkpoints", ckpt_name)
