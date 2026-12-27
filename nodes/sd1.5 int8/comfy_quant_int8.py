@@ -1311,6 +1311,12 @@ class _Sd15CudaGraphExecutor:
                         sy = self._orig(sx, st, **c_cap)
                 torch.cuda.current_stream().wait_stream(s)
                 torch.cuda.synchronize()
+                # ComfyUI 0.50's default cudaMallocAsync allocator only makes
+                # memory allocated inside a capture valid after a replay. Without
+                # this replay the captured output is read/destroyed while still
+                # pending, and c10's warn_or_error_on_sync aborts the process.
+                graph.replay()
+                torch.cuda.synchronize()
         except Exception as exc:  # noqa: BLE001
             _g = locals().get("graph")
             if _g is not None:
