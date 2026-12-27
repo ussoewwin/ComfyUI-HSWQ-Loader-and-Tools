@@ -1099,12 +1099,16 @@ class _Sd15CudaGraphExecutor:
     """
 
     _MAX_CAPTURE_LATENT_SIDE = 128  # covers up to 1024x1024; larger runs eager
+    _log_prefix = "[HSWQ INT8][SD1.5 graph]"
     _dead_graphs = []  # failed captures: hold refs so GC never frees their pool mid-sampling
     def __init__(self, base_model):
         self._base = base_model
         self._orig = base_model.apply_model
         self._graphs = {}
-        self._capture_stream = None  # retained capture stream (never freed between captures)
+        self._capture_stream = None
+        self._capture_stream_dev = None
+        self._weights_sig = None
+        self._tracked_params = None
         self._captures = 0
         self._skip = set()
         base_model.apply_model = self._call
@@ -1113,10 +1117,156 @@ class _Sd15CudaGraphExecutor:
         except Exception:
             pass
 
+    def invalidate(self, dev=None):
+        import torch
+
+        if self._graphs:
+            try:
+                if dev is not None:
+                    torch.cuda.synchronize(dev)
+                else:
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+            self._graphs.clear()
+        self._weights_sig = None
+
     def disarm(self):
         if getattr(self._base, "apply_model", None) == self._call:
             self._base.apply_model = self._orig
-        self._graphs.clear()
+        self.invalidate()
+
+    def _weights_fingerprint(self):
+        import torch
+
+        dm = getattr(self._base, "diffusion_model", None)
+        if dm is None:
+            return None
+        if self._tracked_params is None:
+            self._tracked_params = [
+                (mod, attr)
+                for mod in dm.modules()
+                for attr in list(mod._parameters.keys())
+            ]
+        sig = []
+        for mod, attr in self._tracked_params:
+            w = mod._parameters.get(attr)
+            if w is None:
+                sig.append(0)
+            elif hasattr(w, "_qdata"):
+                qd = w._qdata
+                pr = getattr(w, "_params", None)
+                sc = getattr(pr, "scale", None) if pr is not None else None
+                sig.append((
+                    qd.data_ptr() if torch.is_tensor(qd) else 0,
+                    sc.data_ptr() if torch.is_tensor(sc) else 0,
+                ))
+            elif torch.is_tensor(w):
+                sig.append(w.data_ptr())
+            else:
+                sig.append(0)
+        return tuple(sig)
+
+    def _ensure_resident_for_capture(self, dev):
+        import torch
+
+        dm = getattr(self._base, "diffusion_model", None)
+        is_lowvram = bool(getattr(self._base, "model_lowvram", False))
+        off_device = False
+        if dm is not None and not is_lowvram:
+            for m in dm.modules():
+                for w in m._parameters.values():
+                    if w is None:
+                        continue
+                    if hasattr(w, "_qdata"):
+                        qd = w._qdata
+                        if torch.is_tensor(qd) and qd.device != dev:
+                            off_device = True
+                            break
+                        pr = getattr(w, "_params", None)
+                        if pr is not None:
+                            for p_attr in ("scale", "bias", "zero_point"):
+                                pv = getattr(pr, p_attr, None)
+                                if torch.is_tensor(pv) and pv.device != dev:
+                                    off_device = True
+                                    break
+                        if off_device:
+                            break
+                    elif torch.is_tensor(w) and w.device != dev:
+                        off_device = True
+                        break
+                if off_device:
+                    break
+                for bv in m._buffers.values():
+                    if torch.is_tensor(bv) and bv.device != dev:
+                        off_device = True
+                        break
+                if off_device:
+                    break
+
+        if is_lowvram or off_device:
+            self.invalidate(dev)
+            if is_lowvram:
+                patcher = getattr(self._base, "current_patcher", None)
+                if patcher is not None and hasattr(patcher, "load"):
+                    try:
+                        patcher.load(device_to=dev, full_load=True)
+                    except Exception:
+                        pass
+            if dm is not None:
+                for m in dm.modules():
+                    for attr, p in list(m._parameters.items()):
+                        if p is None:
+                            continue
+                        if hasattr(p, "_qdata"):
+                            if torch.is_tensor(p._qdata) and p._qdata.device != dev:
+                                p._qdata = p._qdata.to(dev)
+                            pr = getattr(p, "_params", None)
+                            if pr is not None:
+                                for p_attr in ("scale", "bias", "zero_point"):
+                                    pv = getattr(pr, p_attr, None)
+                                    if torch.is_tensor(pv) and pv.device != dev:
+                                        object.__setattr__(pr, p_attr, pv.to(dev))
+                        elif torch.is_tensor(p) and p.device != dev:
+                            p.data = p.data.to(dev)
+                    for bn, bv in list(m._buffers.items()):
+                        if torch.is_tensor(bv) and bv.device != dev:
+                            m._buffers[bn] = bv.to(dev)
+                torch.cuda.synchronize(dev)
+
+        # Ensure model_sampling buffers (e.g. log_sigmas) reside on the graph
+        # device without calling ms.to(dev) unconditionally.
+        ms = getattr(self._base, "model_sampling", None)
+        if ms is not None:
+            for _bname, _bval in list(getattr(ms, "_buffers", {}).items()):
+                if torch.is_tensor(_bval) and _bval.device != dev:
+                    ms._buffers[_bname] = _bval.to(dev)
+
+        # Re-assert the static precondition right before capture: the patcher
+        # re-attaches LoRA hook state during its load cycle (measured: 391
+        # modules can show weight_function=None after arm), and len(None)
+        # breaks ops.py:1490 inside the captured forward.
+        modified = False
+        if dm is not None and hasattr(dm, "named_modules"):
+            for _n, mod in dm.named_modules():
+                try:
+                    if getattr(mod, "comfy_cast_weights", False):
+                        mod.comfy_cast_weights = False
+                        modified = True
+                    if hasattr(mod, "weight_function") and getattr(
+                        mod, "weight_function", None
+                    ) is None:
+                        mod.weight_function = []
+                        modified = True
+                    if hasattr(mod, "bias_function") and getattr(
+                        mod, "bias_function", None
+                    ) is None:
+                        mod.bias_function = []
+                        modified = True
+                except Exception:
+                    pass
+            if modified:
+                torch.cuda.synchronize(dev)
 
     def _key(self, x, t, c):
         import torch
@@ -1169,6 +1319,10 @@ class _Sd15CudaGraphExecutor:
                 f"capture range ({self._MAX_CAPTURE_LATENT_SIDE}); enable a "
                 "smaller resolution for graph replays"
             )
+        if self._graphs:
+            cur_sig = self._weights_fingerprint()
+            if cur_sig != self._weights_sig:
+                self.invalidate(x.device)
         key = self._key(x, t, c)
         ent = self._graphs.get(key)
         if ent is None:
@@ -1205,55 +1359,9 @@ class _Sd15CudaGraphExecutor:
 
         dev = x.device
 
-        # 1. Pre-load and pin all diffusion_model weights to the graph device BEFORE capture.
-        # This guarantees weights are GPU-resident, eliminating offload_stream dispatch.
-        patcher = getattr(self._base, "current_patcher", None)
-        if patcher is not None and hasattr(patcher, "load"):
-            try:
-                patcher.load(device_to=dev, full_load=True)
-            except Exception:
-                pass
-        dm = getattr(self._base, "diffusion_model", None)
-        if dm is not None:
-            try:
-                dm.to(dev)
-            except Exception:
-                pass
-            for p in dm.parameters():
-                if torch.is_tensor(p) and p.device != dev:
-                    p.data = p.data.to(dev)
-            for b in dm.buffers():
-                if torch.is_tensor(b) and b.device != dev:
-                    b.data = b.data.to(dev)
-            for m in dm.modules():
-                for attr in ("weight", "bias"):
-                    w = getattr(m, attr, None)
-                    if w is None:
-                        continue
-                    # Check QuantizedTensor (or Parameter wrapping QuantizedTensor)
-                    cand = getattr(w, "data", w)
-                    if hasattr(cand, "_qdata") and torch.is_tensor(cand._qdata) and cand._qdata.device != dev:
-                        cand._qdata = cand._qdata.to(dev)
-                    if hasattr(cand, "_params") and cand._params is not None:
-                        for p_attr in ("scale", "bias", "zero_point"):
-                            pv = getattr(cand._params, p_attr, None)
-                            if torch.is_tensor(pv) and pv.device != dev:
-                                setattr(cand._params, p_attr, pv.to(dev))
-                    if hasattr(w, "data") and torch.is_tensor(w.data) and w.data.device != dev:
-                        w.data = w.data.to(dev)
-            torch.cuda.synchronize(dev)
-
-        # 2. Ensure model_sampling buffers (e.g. log_sigmas) reside on the graph
-        # device so timestep lookup never triggers a GPU->CPU sync during capture.
-        ms = getattr(self._base, "model_sampling", None)
-        if ms is not None:
-            try:
-                ms.to(dev)
-            except Exception:
-                pass
-            for _bname, _bval in list(getattr(ms, "_buffers", {}).items()):
-                if torch.is_tensor(_bval) and _bval.device != dev:
-                    ms._buffers[_bname] = _bval.to(dev)
+        # Ensure weights/scales/buffers are resident on dev WITHOUT reallocating
+        # QuantizedTensor params (which would invalidate previously captured graphs).
+        self._ensure_resident_for_capture(dev)
 
         sx = x.clone()
         st = t.clone()
@@ -1266,7 +1374,11 @@ class _Sd15CudaGraphExecutor:
         }
         sc_to = {
             k: v.to(dev).clone()
-            for k, v in (c["transformer_options"].items() if isinstance(c.get("transformer_options"), dict) else ())
+            for k, v in (
+                c["transformer_options"].items()
+                if isinstance(c.get("transformer_options"), dict)
+                else ()
+            )
             if torch.is_tensor(v)
         }
         ctrl = c.get("control")
@@ -1295,37 +1407,11 @@ class _Sd15CudaGraphExecutor:
                 out_c["control"] = {k: list(v) for k, v in sc_ctrl.items()}
             return out_c
 
-        # Re-assert the static precondition right before capture: the patcher
-        # re-attaches LoRA hook state during its load cycle (measured: 391
-        # modules can show weight_function=None after arm), and len(None)
-        # breaks ops.py:1490 inside the captured forward. Rewriting the two
-        # lists is the precondition enforcement for a valid capture, not a
-        # fallback.
-        dm2 = getattr(self._base, "diffusion_model", None)
-        if dm2 is not None and hasattr(dm2, "named_modules"):
-            for _n, mod in dm2.named_modules():
-                try:
-                    if getattr(mod, "comfy_cast_weights", False):
-                        mod.comfy_cast_weights = False
-                    if hasattr(mod, "weight_function") and getattr(
-                        mod, "weight_function", None
-                    ) is None:
-                        mod.weight_function = []
-                    if hasattr(mod, "bias_function") and getattr(
-                        mod, "bias_function", None
-                    ) is None:
-                        mod.bias_function = []
-                except Exception:
-                    pass
-            torch.cuda.synchronize(dev)
-
         _SD15_IN_GRAPH_CAPTURE = True
         try:
-            # Keep one capture stream alive for the lifetime of the executor so
-            # stream-bound resources (cuBLAS workspaces / capture context) are not
-            # torn down and reused by later graphs' replays.
-            if self._capture_stream is None:
+            if self._capture_stream is None or self._capture_stream_dev != dev:
                 self._capture_stream = torch.cuda.Stream(device=dev)
+                self._capture_stream_dev = dev
             s = self._capture_stream
             s.wait_stream(torch.cuda.current_stream())
             with _GraphCaptureSafeScope():
@@ -1333,40 +1419,15 @@ class _Sd15CudaGraphExecutor:
                     for _ in range(3):
                         y_warm = self._orig(sx, st, **_make_c_in())
                     s.synchronize()
-                    # Output buffer is allocated outside the capture so replay
-                    # writes into memory owned by the executor (not graph-internal
-                    # memory nodes that depend on replay lifetime).
                     sy_buf = torch.empty_like(y_warm)
                     del y_warm
                     graph = torch.cuda.CUDAGraph()
                     c_cap = _make_c_in()
-                    # Manual capture_begin/capture_end (same stream `s`) instead of
-                    # `with torch.cuda.graph(...)`, because graph.__enter__ calls
-                    # torch.cuda.empty_cache(), which under cudaMallocAsync trims
-                    # graph pools' free blocks backing earlier graphs' intermediates.
-                    torch.cuda.synchronize()
-                    graph.capture_begin(capture_error_mode="relaxed")
-                    try:
+                    with torch.cuda.graph(graph, stream=s, capture_error_mode="relaxed"):
                         sy_out = self._orig(sx, st, **c_cap)
                         sy_buf.copy_(sy_out)
-                        # cudaMallocAsync: every allocation made during capture
-                        # becomes a graph alloc node. A tensor that survives
-                        # capture_end() has NO matching in-graph free node, so
-                        # each replay re-allocates it and nothing frees it; the
-                        # next launch of that graph is then rejected
-                        # (cudaGraphLaunch with unfreed alloc -> Fatal abort,
-                        # preceded by "uncaptured free of a captured
-                        # allocation"). Drop every capture-scoped reference
-                        # here so the free is recorded inside the graph.
                         del sy_out
                         del c_cap
-                    except BaseException:
-                        try:
-                            graph.capture_end_pre()
-                        except Exception:
-                            pass
-                        raise
-                    graph.capture_end()
                 torch.cuda.current_stream().wait_stream(s)
                 torch.cuda.synchronize()
                 graph.replay()
@@ -1383,6 +1444,7 @@ class _Sd15CudaGraphExecutor:
             raise  # Fail-fast: ensure CUDA Graph capture is 100% correct, never silently degraded
         finally:
             _SD15_IN_GRAPH_CAPTURE = False
+        self._weights_sig = self._weights_fingerprint()
         self._captures += 1
         ctx_shape = (
             tuple(c["c_crossattn"].shape)
@@ -1430,31 +1492,32 @@ def _staticize_for_capture(model) -> bool:
         return False
 
     # 1) every parameter/buffer (and QuantizedTensor payloads) onto the device
-    params_and_buffers = []
-    if hasattr(dm, "named_parameters"):
-        params_and_buffers.extend(list(dm.named_parameters()))
-    if hasattr(dm, "named_buffers"):
-        params_and_buffers.extend(list(dm.named_buffers()))
-    for _name, tensor in params_and_buffers:
-        try:
-            if tensor.device != dev:
-                tensor.data = tensor.data.to(dev)
-            cand = getattr(tensor, "data", tensor)
-            if hasattr(cand, "_qdata") and torch.is_tensor(cand._qdata) and cand._qdata.device != dev:
-                cand._qdata = cand._qdata.to(dev)
-            params = getattr(cand, "_params", None)
-            if params is not None:
-                for attr in ("scale", "bias", "zero_point"):
-                    pv = getattr(params, attr, None)
-                    if torch.is_tensor(pv) and pv.device != dev:
-                        setattr(params, attr, pv.to(dev))
-        except Exception:
-            pass
-    try:
-        if hasattr(dm, "to"):
-            dm.to(dev)
-    except Exception:
-        pass
+    #    in-place without calling dm.to(dev) or touching .data on QuantizedTensor
+    #    (which triggers _handle_detach and clones .scale allocations).
+    for mod in dm.modules():
+        for _attr, p in list(mod._parameters.items()):
+            if p is None:
+                continue
+            try:
+                if hasattr(p, "_qdata"):
+                    if torch.is_tensor(p._qdata) and p._qdata.device != dev:
+                        p._qdata = p._qdata.to(dev)
+                    params = getattr(p, "_params", None)
+                    if params is not None:
+                        for pattr in ("scale", "bias", "zero_point"):
+                            pv = getattr(params, pattr, None)
+                            if torch.is_tensor(pv) and pv.device != dev:
+                                object.__setattr__(params, pattr, pv.to(dev))
+                elif torch.is_tensor(p) and p.device != dev:
+                    p.data = p.data.to(dev)
+            except Exception:
+                pass
+        for bn, bv in list(mod._buffers.items()):
+            try:
+                if torch.is_tensor(bv) and bv.device != dev:
+                    mod._buffers[bn] = bv.to(dev)
+            except Exception:
+                pass
     torch.cuda.synchronize(dev)
 
     # 2) disable the cast pump + patch hooks on every module (no offload
@@ -1688,14 +1751,30 @@ class SD15ModelPatcher(_sd15_mp.ModelPatcher):
     per-model behaviour without touching the shared ModelPatcher class.
     """
 
+    def _sync_graph_executor(self):
+        ex = getattr(self.model, "_hswq_sd15_graph_executor", None)
+        if ex is not None and getattr(ex, "_graphs", None):
+            try:
+                if ex._weights_fingerprint() != ex._weights_sig:
+                    ex.invalidate()
+            except Exception:
+                ex.invalidate()
+
     def load(self, *args, **kwargs):
         res = super().load(*args, **kwargs)
         _rebind_lowvram_instances(self.model)
+        self._sync_graph_executor()
         return res
 
     def partially_load(self, *args, **kwargs):
         res = super().partially_load(*args, **kwargs)
         _rebind_lowvram_instances(self.model)
+        self._sync_graph_executor()
+        return res
+
+    def unpatch_model(self, *args, **kwargs):
+        res = super().unpatch_model(*args, **kwargs)
+        self._sync_graph_executor()
         return res
 
 
