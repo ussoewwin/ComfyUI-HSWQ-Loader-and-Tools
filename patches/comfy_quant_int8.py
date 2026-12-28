@@ -17,6 +17,7 @@ Applied from ComfyUI-HSWQ-Loader-and-Tools so ComfyUI core updates do not wipe i
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -1495,10 +1496,6 @@ def _bake_int8_patches_on_dynamic_patcher(patcher, device_to) -> int:
     # Never apply the retired SDXL (3.3.0) Dynamic bake to them.
     if _model_is_zimage_nvfp4_parity(getattr(patcher, "model", None)):
         return 0
-    if getattr(patcher, "_hswq_krea2_int8_pack", False) or getattr(
-        getattr(patcher, "model", None), "_hswq_krea2_int8_pack", False
-    ):
-        return 0
     if not getattr(patcher, "patches", None):
         return 0
     try:
@@ -1606,6 +1603,8 @@ def _patch_model_patcher_dynamic_int8_lora_bake() -> bool:
             full_load=full_load,
             dirty=dirty,
         )
+        if getattr(self.model, _STOCK_PLAIN_INT8_FLAG, False):
+            return result
         if not bool(getattr(self.model, "_hswq_bake_enabled", True)):
             return result
         # INT8 LoRA bake only — never touch Nunchaku SVDQ (class is often Lumina2).
@@ -2220,6 +2219,118 @@ def _patch_load_lora_key_counts() -> bool:
 
 
 _COMFY_KITCHEN_INT8_FALLBACK_PATCHED = False
+_STOCK_CK_SNAPSHOT = None
+_STOCK_PLAIN_INT8_FLAG = "_hswq_stock_plain_int8"
+
+
+def _capture_stock_comfy_kitchen_int8() -> None:
+    """Save pristine comfy_kitchen INT8 callables before our global fallbacks wrap them."""
+    global _STOCK_CK_SNAPSHOT
+    if _STOCK_CK_SNAPSHOT is not None:
+        return
+    import inspect as _inspect
+    import comfy_kitchen.backends.cuda as ck_cuda
+    import comfy_kitchen.tensor.base as ck_base
+    import comfy_kitchen.tensor.int8 as ck_int8
+
+    layout_cls = ck_int8.TensorWiseINT8Layout
+    table = ck_base._LAYOUT_DISPATCH_TABLE
+    ops_to_keys = {
+        "linear": torch.ops.aten.linear.default,
+        "mm": torch.ops.aten.mm.default,
+        "addmm": torch.ops.aten.addmm.default,
+    }
+    dispatch = {}
+    for name, top in ops_to_keys.items():
+        sub = table.get(top)
+        dispatch[top] = (top in table, sub.get(layout_cls) if isinstance(sub, dict) else None)
+
+    _STOCK_CK_SNAPSHOT = {
+        "ck_cuda_int8_linear": getattr(ck_cuda, "int8_linear", None),
+        "layout_dequantize": _inspect.getattr_static(layout_cls, "dequantize"),
+        "layout_dequantize_embedding": _inspect.getattr_static(layout_cls, "dequantize_embedding"),
+        "dispatch": dispatch,
+        "layout_cls": layout_cls,
+        "table": table,
+        "ck_int8_linear_handle": getattr(ck_int8, "_handle_int8_linear_tensorwise", None),
+        "ck_int8_mm_handle": getattr(ck_int8, "_handle_int8_mm_tensorwise", None),
+        "ck_int8_addmm_handle": getattr(ck_int8, "_handle_int8_addmm_tensorwise", None),
+        "ck_int8": ck_int8,
+        "ck_cuda": ck_cuda,
+    }
+
+
+@contextlib.contextmanager
+def _stock_plain_int8_ck_scope():
+    """Run a stock-loaded plain INT8 model forward on pristine comfy_kitchen INT8 functions.
+
+    Restores only the comfy_kitchen entries wrapped by _patch_comfy_kitchen_int8_gemm_fallback
+    for the duration of this model's own apply_model call, then restores the exact previous
+    global objects in finally (never peels other families).
+    """
+    snap = _STOCK_CK_SNAPSHOT
+    if snap is None:
+        yield
+        return
+
+    ck_cuda = snap["ck_cuda"]
+    ck_int8 = snap["ck_int8"]
+    layout_cls = snap["layout_cls"]
+    table = snap["table"]
+
+    saved = {
+        "ck_cuda_int8_linear": ck_cuda.int8_linear,
+        "layout_dequantize": inspect.getattr_static(layout_cls, "dequantize"),
+        "layout_dequantize_embedding": inspect.getattr_static(layout_cls, "dequantize_embedding"),
+        "dispatch": {},
+        "ck_int8_linear_handle": getattr(ck_int8, "_handle_int8_linear_tensorwise", None),
+        "ck_int8_mm_handle": getattr(ck_int8, "_handle_int8_mm_tensorwise", None),
+        "ck_int8_addmm_handle": getattr(ck_int8, "_handle_int8_addmm_tensorwise", None),
+    }
+    for top in snap["dispatch"]:
+        sub = table.get(top)
+        saved["dispatch"][top] = (top in table, sub.get(layout_cls) if isinstance(sub, dict) else None)
+
+    try:
+        ck_cuda.int8_linear = snap["ck_cuda_int8_linear"]
+        setattr(layout_cls, "dequantize", snap["layout_dequantize"])
+        setattr(layout_cls, "dequantize_embedding", snap["layout_dequantize_embedding"])
+        ck_int8._handle_int8_linear_tensorwise = snap["ck_int8_linear_handle"]
+        ck_int8._handle_int8_mm_tensorwise = snap["ck_int8_mm_handle"]
+        ck_int8._handle_int8_addmm_tensorwise = snap["ck_int8_addmm_handle"]
+        for top, (_was_present, handler) in snap["dispatch"].items():
+            if _was_present:
+                table.setdefault(top, {})[layout_cls] = handler
+            elif top in table:
+                table[top].pop(layout_cls, None)
+        yield
+    finally:
+        ck_cuda.int8_linear = saved["ck_cuda_int8_linear"]
+        setattr(layout_cls, "dequantize", saved["layout_dequantize"])
+        setattr(layout_cls, "dequantize_embedding", saved["layout_dequantize_embedding"])
+        ck_int8._handle_int8_linear_tensorwise = saved["ck_int8_linear_handle"]
+        ck_int8._handle_int8_mm_tensorwise = saved["ck_int8_mm_handle"]
+        ck_int8._handle_int8_addmm_tensorwise = saved["ck_int8_addmm_handle"]
+        for top, (was_present, handler) in saved["dispatch"].items():
+            if was_present:
+                table.setdefault(top, {})[layout_cls] = handler
+            elif top in table:
+                table[top].pop(layout_cls, None)
+
+
+def _attach_stock_plain_int8_apply_scope(base_model) -> None:
+    """Wrap only this BaseModel instance's apply_model in the stock comfy_kitchen scope."""
+    orig = getattr(base_model, "apply_model", None)
+    if orig is None or getattr(orig, "_hswq_stock_plain_int8_scope", False):
+        return
+
+    def apply_model(*args, **kwargs):
+        with _stock_plain_int8_ck_scope():
+            return orig(*args, **kwargs)
+
+    apply_model._hswq_stock_plain_int8_scope = True
+    apply_model._hswq_stock_plain_int8_orig = orig
+    base_model.apply_model = apply_model
 
 
 def _patch_comfy_kitchen_int8_gemm_fallback() -> bool:
@@ -2231,6 +2342,10 @@ def _patch_comfy_kitchen_int8_gemm_fallback() -> bool:
     _patch_comfy_kitchen_rms_rope_fallback()
     if _COMFY_KITCHEN_INT8_FALLBACK_PATCHED:
         return True
+    try:
+        _capture_stock_comfy_kitchen_int8()
+    except Exception as _cap_err:
+        logger.warning("[HSWQ INT8] stock comfy_kitchen snapshot failed: %s", _cap_err)
 
     applied = []
     import torch
@@ -3557,6 +3672,78 @@ def tag_krea2_model(model) -> bool:
     return True
 
 
+def _resolve_stock_callable(fn, target_name, target_module):
+    import inspect
+    queue = [fn]
+    seen = set()
+    while queue and len(seen) < 512:
+        cur = queue.pop(0)
+        if cur is None or not callable(cur) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if getattr(cur, "__name__", None) == target_name and getattr(cur, "__module__", None) == target_module:
+            return cur
+        nxt_w = getattr(cur, "__wrapped__", None)
+        if inspect.isfunction(nxt_w) and id(nxt_w) not in seen:
+            queue.append(nxt_w)
+        closure = getattr(cur, "__closure__", None)
+        freevars = getattr(getattr(cur, "__code__", None), "co_freevars", ())
+        if closure:
+            for _n, cell in zip(freevars, closure):
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if inspect.isfunction(val) and id(val) not in seen:
+                    queue.append(val)
+    raise RuntimeError(f"[HSWQ INT8] Could not resolve stock {target_module}.{target_name}")
+
+
+@contextlib.contextmanager
+def _stock_int8_unet_load_scope():
+    """Run plain INT8 DiT UNet load on stock ComfyUI ops and restore globals after."""
+    import comfy.model_detection as model_detection
+    import comfy.ops as ops
+
+    targets = [
+        (ops, "mixed_precision_ops"),
+        (ops, "_load_quantized_module"),
+        (model_detection, "detect_unet_config"),
+        (model_detection, "model_config_from_unet"),
+    ]
+    saved = [(obj, name, getattr(obj, name)) for obj, name in targets]
+    try:
+        stock_mp = _resolve_stock_callable(ops.mixed_precision_ops, "mixed_precision_ops", "comfy.ops")
+        stock_load = _resolve_stock_callable(ops._load_quantized_module, "_load_quantized_module", "comfy.ops")
+        stock_detect = _resolve_stock_callable(
+            model_detection.detect_unet_config, "detect_unet_config", "comfy.model_detection"
+        )
+
+        def stock_like_model_config_from_unet(state_dict, unet_key_prefix, use_base_if_no_match=False, metadata=None):
+            import comfy.supported_models_base
+            import comfy.utils
+            unet_config = stock_detect(state_dict, unet_key_prefix, metadata=metadata)
+            if unet_config is None:
+                return None
+            model_config = comfy.model_detection.model_config_from_unet_config(unet_config, state_dict, unet_key_prefix)
+            if model_config is None and use_base_if_no_match:
+                model_config = comfy.supported_models_base.BASE(unet_config)
+            quant_config = comfy.utils.detect_layer_quantization(state_dict, unet_key_prefix)
+            if quant_config:
+                if model_config is None:
+                    return None
+                model_config.quant_config = quant_config
+            return model_config
+
+        ops.mixed_precision_ops = stock_mp
+        ops._load_quantized_module = stock_load
+        model_detection.detect_unet_config = stock_detect
+        model_detection.model_config_from_unet = stock_like_model_config_from_unet
+        yield
+    finally:
+        for obj, name, val in saved:
+            setattr(obj, name, val)
+
 def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwargs):
     import logging
     import torch
@@ -3571,97 +3758,26 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
     needs_conv2d = checkpoint_needs_hswq_int8_conv2d(unet_path)
 
     if is_int8 and is_convrot and not needs_conv2d:
-        # Peel Z Image comfy_parity + ZI bake hooks before Krea2/DiT stock load.
-        # Without this, comfy_parity stays on mixed_precision_ops / _load_quantized_module
-        # from the previous Z Image run, arming _hswq_int8_convrot on Krea2 INT8 ConvRot
-        # layers and installing forward_parity (online act rotate) on every Linear.
-        try:
-            import comfy.ops as _ops
-
-            from ..nodes.zimage_convrot_nvfp4.nvfp4_comfy_parity import (
-                peel_non_product_nvfp4_ops,
-                restore_nvfp4_tc_product_stack,
-            )
-            from ..nodes.zimage_convrot_nvfp4.nvfp4_lora_bake import (
-                uninstall_zimage_nvfp4_lora_bake,
-            )
-            from ..nodes.zimage_convrot_nvfp4.zi_nvfp4_forward import (
-                peel_all_nvfp4_linear_lora_bake,
-            )
-
-            restore_nvfp4_tc_product_stack()
-            peel_non_product_nvfp4_ops(_ops)
-            uninstall_zimage_nvfp4_lora_bake()
-            peel_all_nvfp4_linear_lora_bake(_ops.mixed_precision_ops().Linear)
-        except Exception as e:
-            logging.warning(
-                "[HSWQ INT8] clear Z Image NVFP4 contamination for Krea2/DiT failed: %s", e
-            )
-        model_options = {}
-        # ConvRot INT8 DiT / Lumina2 / Krea2 (is_int8 and is_convrot and not needs_conv2d)
-        # need low-rank residual LoRA bake + forward (INT8 8-bit requant rounds away small
-        # style-LoRA deltas, and stock LowVramPatch fails on INT8 ConvRot because
-        # MixedPrecisionOps.Linear sets want_requant=False for int8_tensorwise and
-        # _dit_quant_lock skips dequantization on Step 2+). Low-rank residual keeps the
-        # packed QT untouched in VBAR/mmap and adds the exact FP16/BF16 delta in Linear.forward.
-        krea2_bake_ok = False
-        try:
-            from ..nodes.krea2_convrot_int8.comfy_quant_int8_krea2 import (
-                apply_comfy_quant_int8_patches as apply_krea2_convrot_int8_patches,
-            )
-            from ..nodes.krea2_convrot_int8.int8_lora_bake import (
-                install_krea2_int8_lora_bake,
-                reset_krea2_int8_lora_bake_log_counters,
-            )
-            from ..nodes.krea2_convrot_int8.int8_forward import (
-                reset_int8_forward_stats,
-            )
-
-            if apply_krea2_convrot_int8_patches():
-                krea2_bake_ok = install_krea2_int8_lora_bake(force=True)
-            reset_int8_forward_stats()
-            reset_krea2_int8_lora_bake_log_counters()
-            if krea2_bake_ok:
-                logging.info(
-                    "[HSWQ INT8] ConvRot INT8 DiT/Krea2 residual LoRA bake+forward "
-                    "installed: %s",
-                    unet_name,
-                )
-            else:
-                logging.warning(
-                    "[HSWQ INT8] ConvRot INT8 DiT/Krea2 residual LoRA install "
-                    "failed; LoRA stays stock (requant): %s",
-                    unet_name,
-                )
-        except Exception as e:
-            logging.warning(
-                "[HSWQ INT8] ConvRot INT8 DiT/Krea2 LoRA install failed: %s", e
-            )
-
+        # Plain ConvRot INT8 DiT packs (Krea2, MOSS, etc. - BF16/FP16 protected Linear only, no Conv2d)
+        # load and run LoRA on stock ComfyUI mixed_precision_ops without family-specific patches.
         logging.info(
-            "[HSWQ INT8] DiT/Krea2 ConvRot — stock-equivalent load "
-            "(no INT8 Conv2d patches): %s",
+            "[HSWQ INT8] Plain ConvRot INT8 UNet load via stock ComfyUI ops (no family patches): %s",
             unet_name,
         )
         print(
-            f"[HSWQ INT8] ConvRot DiT/Krea2 stock-equivalent load: {unet_name}",
+            f"[HSWQ INT8] Loading INT8 UNet on stock ComfyUI ops: {unet_name}",
             flush=True,
         )
-        model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
+        with _stock_int8_unet_load_scope():
+            model = comfy.sd.load_diffusion_model(unet_path, model_options={})
         try:
-            setattr(model, "_hswq_bake_enabled", True)
-            if getattr(model, "model", None) is not None:
-                setattr(model.model, "_hswq_bake_enabled", True)
-        except Exception:
-            pass
-        if krea2_bake_ok:
-            # Stamp for the ConvRot INT8 residual bake hook (survives ModelPatcher
-            # clones made by LoRA / DisTorch2 nodes).
-            model._hswq_krea2_int8_pack = True
-            inner_model = getattr(model, "model", None)
-            if inner_model is not None:
-                inner_model._hswq_krea2_int8_pack = True
-
+            setattr(model, _STOCK_PLAIN_INT8_FLAG, True)
+            _base_model = getattr(model, "model", None)
+            if _base_model is not None:
+                setattr(_base_model, _STOCK_PLAIN_INT8_FLAG, True)
+                _attach_stock_plain_int8_apply_scope(_base_model)
+        except Exception as _iso_err:
+            logger.warning("[HSWQ INT8] stock plain INT8 runtime isolation attach failed: %s", _iso_err)
     elif is_int8:
         apply_comfy_quant_int8_patches()
         model_options = {}

@@ -2,9 +2,7 @@
 
 Why a residual instead of baking into the packed weight: the pack stores 4-bit
 codes (16 levels). A LoRA delta is ~0.1-0.8% of amax, i.e. below half a code
-step, so requantising a patched weight rounds the delta away. The ConvRot INT8
-sibling states the same mechanism at 8 bits
-(``nodes/krea2_convrot_int8/int8_lora_bake.py``). The pack weight therefore
+step, so requantising a patched weight rounds the delta away. The pack weight therefore
 stays untouched and the delta is added after the stock GEMM:
 
     out = stock_forward(x) + sum_terms( ((x @ dn^T) @ up^T) * scale )
