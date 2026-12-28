@@ -72,12 +72,14 @@ def zi_nvfp4_local_load_scope(use_tc: bool):
     import torch
 
     import comfy.model_detection as model_detection
+    import comfy.model_management as model_management
+    import comfy.model_patcher as model_patcher
     import comfy.ops as ops
     from comfy.quant_ops import QuantizedTensor
 
     from ...patches.comfy_quant_int8 import (
         _normalize_comfy_quant_tensor,
-        apply_comfy_quant_int8_patches,
+        _patch_comfy_kitchen_rms_rope_fallback,
     )
     from .nvfp4_conf import (
         decode_comfy_quant_conf,
@@ -97,19 +99,34 @@ def zi_nvfp4_local_load_scope(use_tc: bool):
         make_nvfp4_linear_forward,
     )
 
-    target_names = (
+    target_names = [
         (ops, "mixed_precision_ops"),
         (ops, "_load_quantized_module"),
         (model_detection, "detect_unet_config"),
         (model_detection, "calculate_transformer_depth"),
         (model_detection, "model_config_from_unet"),
-    )
+        (model_management, "load_models_gpu"),
+    ]
+    # Include model_patcher methods only when present so save/restore never fails.
+    for _cls_name, _attr in (
+        ("ModelPatcherDynamic", "load"),
+        ("ModelPatcherDynamic", "partially_load"),
+        ("ModelPatcher", "load"),
+        ("ModelPatcher", "partially_load"),
+        ("ModelPatcher", "patch_weight_to_device"),
+        ("LowVramPatch", "__call__"),
+    ):
+        _cls = getattr(model_patcher, _cls_name, None)
+        if _cls is not None and hasattr(_cls, _attr):
+            target_names.append((_cls, _attr))
     saved = [(obj, name, getattr(obj, name)) for obj, name in target_names]
 
     try:
-        # Enable INT8 load/kitchen safety helpers first; their global mp / load
-        # wrappers are replaced below inside this scope and restored on exit.
-        apply_comfy_quant_int8_patches()
+        # Arm only the Blackwell rms_rope safety fallback. Do NOT call
+        # apply_comfy_quant_int8_patches() here: its global int8 GEMM fallback /
+        # LowVram / Dynamic.load wrappers would leak outside this scope and alter
+        # later CPU/INT8 text-encoder execution (1st vs 2nd+ run drift).
+        _patch_comfy_kitchen_rms_rope_fallback()
 
         stock_mp = _resolve_unwrapped_stock(ops.mixed_precision_ops, "mixed_precision_ops")
         stock_load = _resolve_unwrapped_stock(

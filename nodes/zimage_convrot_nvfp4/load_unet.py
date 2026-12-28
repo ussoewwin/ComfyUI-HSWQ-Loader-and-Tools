@@ -10,6 +10,9 @@ act rotate (``_hswq_nvfp4_convrot_parity``) via ``apply_nvfp4_comfy_parity``.
     families never mix into ZI NVFP4 TC or parity construction; globals are
     restored to their exact entry objects on scope exit (no peel required).
   - INT8 ConvRot: ComfyUI core / kitchen as-is.
+  - LoRA bake is bound per ModelPatcher instance via ``CallbacksMP.ON_LOAD``
+    (inherited by ``model.clone()``), so global ``ModelPatcherDynamic.load`` /
+    ``ModelPatcher.load`` / ``mm.load_models_gpu`` are never wrapped.
 
 All logic under ``nodes/zimage_convrot_nvfp4`` (legacy SDXL ConvRot NVFP4 package retired).
 """
@@ -258,9 +261,11 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
         reset_int8_lora_log_counters,
         summarize_int8_lora_capability,
     )
+    from comfy.patcher_extension import CallbacksMP
+
     from .nvfp4_lora_bake import (
-        install_zimage_nvfp4_lora_bake,
         reset_zimage_nvfp4_lora_bake_log_counters,
+        run_zimage_nvfp4_lora_bake_on_patcher,
     )
     from .zi_local_load import zi_nvfp4_local_load_scope
 
@@ -282,12 +287,6 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
             "  [HSWQ NVFP4] Z Image: parity (stock GEMM + act rotate) in local load scope",
             flush=True,
         )
-    if not install_zimage_nvfp4_lora_bake(force=True):
-        raise RuntimeError(
-            "[HSWQ NVFP4] Z Image UNet requires Dynamic ConvRot NVFP4 LoRA bake"
-        )
-    _ensure_dynamic_load_bake_wrap()
-    _install_permanent_dynamic_load_guard()
     reset_int8_lora_log_counters()
     reset_nvfp4_lora_log_counters()
     reset_zimage_nvfp4_lora_bake_log_counters()
@@ -310,6 +309,21 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
             model.model._hswq_zi_nvfp4_pack = True
     except Exception:
         pass
+
+    # Family-scoped LoRA bake: bind only on this ModelPatcher instance (inherited
+    # by model.clone() via ComfyUI callbacks copy), never wrapping global
+    # ModelPatcherDynamic.load / ModelPatcher.load / mm.load_models_gpu.
+    def _zi_nvfp4_local_on_load(patcher, device_to=None, *args, **kwargs):
+        inner = getattr(patcher, "model", None)
+        if not bool(getattr(inner, "_hswq_bake_enabled", True)):
+            return
+        run_zimage_nvfp4_lora_bake_on_patcher(
+            patcher, device_to=device_to, reason="instance ON_LOAD"
+        )
+
+    model.add_callback_with_key(
+        CallbacksMP.ON_LOAD, "hswq_zi_nvfp4_local_bake", _zi_nvfp4_local_on_load
+    )
     summarize_int8_lora_capability(model)
     return (model,)
 
