@@ -143,6 +143,36 @@ def build_distorch2_unet_loader(base_cls):
             return inputs
 
         def override(self, *args, **kwargs):
+            # Plain ConvRot INT8 packs (Krea2 / MOSS etc.) do not need hswq_bake:
+            # stock LoRA runs on the stock DynamicVRAM loader path, and non-dynamic
+            # ModelPatcher LoRA paths use different math in Comfy core. Keep them on
+            # stock loader defaults. Non-plain hybrid formats keep legacy switches.
+            is_plain_int8 = False
+            try:
+                import folder_paths
+                from ..patches.comfy_quant_int8 import (
+                    checkpoint_looks_like_comfy_quant_int8,
+                    checkpoint_looks_like_comfy_quant_convrot,
+                    checkpoint_needs_hswq_int8_conv2d,
+                )
+                wd = kwargs.get("weight_dtype", "default")
+                unet_name = kwargs.get("unet_name", args[0] if args else None)
+                if isinstance(unet_name, str) and wd in ("int8_tensorwise", "default"):
+                    unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+                    if (
+                        checkpoint_looks_like_comfy_quant_int8(unet_path)
+                        and checkpoint_looks_like_comfy_quant_convrot(unet_path)
+                        and not checkpoint_needs_hswq_int8_conv2d(unet_path)
+                    ):
+                        is_plain_int8 = True
+            except Exception as e:
+                logger.warning("[HSWQ DisTorch2] plain INT8 probe failed (%s); using legacy path", e)
+
+            if is_plain_int8:
+                # Do not pass hswq_bake to the loader and skip non-dynamic cloning.
+                kwargs.pop("hswq_bake", None)
+                return super().override(*args, **kwargs)
+
             out = super().override(*args, **kwargs)
             try:
                 # UI toggle: hswq_bake ON = HSWQ path -> legacy patcher (DisTorch
