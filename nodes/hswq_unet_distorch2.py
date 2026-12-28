@@ -169,8 +169,10 @@ def build_distorch2_unet_loader(base_cls):
                 logger.warning("[HSWQ DisTorch2] plain INT8 probe failed (%s); using legacy path", e)
 
             if is_plain_int8:
-                # Do not pass hswq_bake to the loader and skip non-dynamic cloning.
+                # Plain INT8 packs run stock ops; load non-dynamic ONCE so DisTorch
+                # partially_load placement (CPU offload) runs and keeps _distorch_v2_meta.
                 kwargs.pop("hswq_bake", None)
+                kwargs["disable_dynamic"] = True
                 return super().override(*args, **kwargs)
 
             out = super().override(*args, **kwargs)

@@ -767,13 +767,33 @@ def calculate_safetensor_vvram_allocation(model_patcher, virtual_vram_str):
     # Calculate model size
     model = model_patcher.model if hasattr(model_patcher, 'model') else model_patcher
     total_memory = 0
+    # Plain stock-loaded INT8 models only: size QuantizedTensor weights by their real
+    # resident bytes (qdata + scale) so CPU quotas match actual offload size. Other
+    # models keep the previous formula unchanged.
+    use_quant_bytes = bool(
+        getattr(model_patcher, "_hswq_stock_plain_int8", False)
+        or getattr(model, "_hswq_stock_plain_int8", False)
+    )
+    try:
+        from comfy.quant_ops import QuantizedTensor as _QT
+    except Exception:
+        _QT = ()
+
+    def _tensor_bytes(t):
+        if use_quant_bytes and isinstance(t, _QT):
+            n = t._qdata.numel() * t._qdata.element_size()
+            sc = getattr(t._params, "scale", None)
+            if torch.is_tensor(sc):
+                n += sc.numel() * sc.element_size()
+            return n
+        return t.numel() * t.element_size()
 
     for name, module in model.named_modules():
         if hasattr(module, "weight"):
             if module.weight is not None:
-                total_memory += module.weight.numel() * module.weight.element_size()
+                total_memory += _tensor_bytes(module.weight)
             if hasattr(module, "bias") and module.bias is not None:
-                total_memory += module.bias.numel() * module.bias.element_size()
+                total_memory += _tensor_bytes(module.bias)
 
     model_size_gb = total_memory / (1024**3)
     new_model_size_gb = max(0, model_size_gb - virtual_vram_gb)

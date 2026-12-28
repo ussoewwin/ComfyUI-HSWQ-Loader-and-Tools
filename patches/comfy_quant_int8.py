@@ -3807,7 +3807,7 @@ def _stock_int8_unet_load_scope():
         for obj, name, val in saved:
             setattr(obj, name, val)
 
-def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwargs):
+def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable_dynamic=False, **kwargs):
     import logging
     import torch
     import folder_paths
@@ -3832,7 +3832,9 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
             flush=True,
         )
         with _stock_int8_unet_load_scope():
-            model = comfy.sd.load_diffusion_model(unet_path, model_options={})
+            model = comfy.sd.load_diffusion_model(
+                unet_path, model_options={}, disable_dynamic=bool(disable_dynamic)
+            )
         try:
             _attach_stock_plain_int8_model_isolation(model)
         except Exception as _iso_err:
@@ -4184,6 +4186,7 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
                 return load_unet_hswq_weight_dtype(
                     unet_name, weight_dtype,
                     hswq_bake=kwargs.get("hswq_bake", True),
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
                 )
             # default: auto-detect INT8 checkpoints only; otherwise original FP path.
             import folder_paths
@@ -4193,6 +4196,7 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
                 return load_unet_hswq_weight_dtype(
                     unet_name, weight_dtype,
                     hswq_bake=kwargs.get("hswq_bake", True),
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
                 )
             return _orig_load_unet(self, unet_name, weight_dtype, **kwargs)
 
