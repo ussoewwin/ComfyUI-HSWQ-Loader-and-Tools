@@ -270,3 +270,104 @@ Plan-only document; no code is modified by this plan.
 - Whether `_patch_comfy_kitchen_rms_rope_fallback` is needed by SDXL.
 - Whether `_clear_zimage_parity_contamination_for_sdxl()` mutates globals used by non-SDXL paths (read in Phase 0).
 - Current pre-change SDXL 25-seed gate value for this pack (baseline to be measured in Phase 0).
+
+---
+
+## 7. Addendum (2026-12-28): Source-verified corrections, omitted global wrappers, and mandatory MCP-only test protocol
+
+This addendum supersedes conflicting statements in the sections above (earlier text is left unmodified for history). Nothing here is implemented. Items marked "source read" were verified by reading the named source lines in this repository, ComfyUI 0.50.0, or comfy_kitchen 0.2.45; items marked "header measured" were read from the safetensors header of `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors`. Runtime behavior is not claimed as measured unless stated.
+
+### 7.0 Mandatory test protocol (Owner rule, 2026-12-28) - ComfyUI MCP on the production environment only
+
+1. **All runtime tests, verification gates (Gates A-E and Phase 0 runtime measurements), and reproductions must run on the production ComfyUI instance through ComfyUI MCP (`source_comfyui_*` tools).**
+2. **Self-made test scripts, simplified replacement scripts, standalone `python_embeded` tensor probes, and synthetic test harnesses must NOT be used as a substitute for production verification.**
+3. Static source reading and reading safetensors headers are allowed only for static analysis. Results from them must be labeled "source read" or "header measured", never "tested on runtime"; any runtime consequence derived from them remains **unmeasured** until confirmed on the production instance through ComfyUI MCP.
+4. The agent never restarts ComfyUI and never injects test prompts through anything other than ComfyUI MCP. Live ComfyUI restarts are performed manually by the Owner. Live `custom_nodes` sync, when ordered, is file copy only (never moving live git refs).
+
+### 7.1 Correction to S-3 (4D Conv2d forward formula - the previous formula is invalid)
+
+- **Header measured**: the 7 quantized 4D Conv2d weights are stored as **4D `int8` tensors** (e.g. `[1280, 1280, 3, 3]`) with `weight_scale` of shape `[out, 1, 1, 1]` and `.comfy_quant` containing `convrot: true`, `convrot_groupsize: 256`.
+- **Why `weight.dequantize()` as written in S-3 fails (source read)**: when `params.convrot` is True, `TensorWiseINT8Layout.dequantize` calls `torch.ops.comfy_kitchen.dequantize_int8_convrot_weight_dtype` (`comfy_kitchen/tensor/int8.py` L194-197), and the CUDA backend raises `ValueError("ConvRot INT8 weight dequantization expects a 2D q tensor")` for `q.dim() != 2` (`comfy_kitchen/backends/cuda/__init__.py` L1870-1871). Note also that `_patch_comfy_kitchen_int8_gemm_fallback` currently overwrites `TensorWiseINT8Layout.dequantize` with HSWQ's `_safe_dequantize` (`patches/comfy_quant_int8.py` L2540), which is itself a global patch that S-3/S-4 removes or scopes out.
+- **Why `[out, -1]` reshape is also wrong (source read)**: Conv2d ConvRot rotation is along `in_channels`, not along `in_channels * kh * kw`. In `nodes/native_convert_int8.py` L144-153 (`rotate_weight_conv2d`), weight `(O, I, kH, kW)` is permuted to `(O, kH, kW, I)` so Hadamard groups run over `in_channels`. Flattening spatial kernel positions into the row dimension rotates a different basis.
+- **How legacy Conv2d actually ran (source read)**: `_arm_hswq_conv2d_convrot` (`patches/comfy_quant_int8.py` L960-998) rewrites `params.convrot` to `False` so dequant is `q * scale` only (weight remains in the rotated basis). Forward then rotates the **activation** along NCHW channels with `rotate_activation_nchw` (`patches/comfy_quant_int8.py` L1118-1122 -> `nodes/native_convert_int8.py` L183-192) and runs `conv2d` (`_conv_forward` handling non-zero `padding_mode`).
+- **Replacement design for S-3 (choose and state explicitly before coding)**:
+  - **Option A (preserve legacy arithmetic)**: dequantize with `convrot=False` (`q * scale` on the float side, no 2D ConvRot kernel), apply channel-wise NCHW activation rotation (self-contained, no shared-global writes), then `conv2d`. Because external LoRA deltas live in the original basis, a `weight_function` cannot be applied directly to a rotated-basis weight; when `weight_function` is non-empty on that layer, use Option B for that layer.
+  - **Option B (un-rotate weights into the original basis, no activation rotation)**: un-rotate dequantized weights along `in_channels` (`unrotate_weight_conv2d` equivalent: permute to `(O, kH, kW, I)`, multiply by `H` per group, permute back) and apply `weight_function` (LoRA) on those original-basis FP weights, then `conv2d` on the un-rotated input. **Note (unmeasured)**: running on un-rotated activations removes the activation rotation legacy Option A had, so rounding correlation can differ; verify through ComfyUI MCP on production ComfyUI (Gate C 25-seed trajectory gate and LoRA A/B runs).
+  - Neither option may call `_make_quantized_conv2d` via a fake ops namespace or touch `_lora_convert_logs` / `_lora_set_logs` / `_console` in `patches/comfy_quant_int8.py`.
+
+### 7.2 Omitted global wrapper that re-arms `apply_comfy_quant_int8_patches()` on every `load_state_dict_guess_config` (SAM3 wrapper)
+
+- **Source read**: `__init__.py` L161-168 calls `_patch_load_state_dict_guess_config_int8()` at import time, which replaces `comfy.sd.load_state_dict_guess_config` with `_safe_load_state_dict_guess_config` (`patches/comfy_quant_int8.py` L3234-3282).
+- **`_safe_load_state_dict_guess_config` calls `apply_comfy_quant_int8_patches()` unconditionally at L3266, before checking `is_sam3` at L3269.** Non-SAM3 checkpoints only skip the SAM3 body at L3271 and delegate to the original function.
+- Consequence: even after S-2 removes the direct `apply_comfy_quant_int8_patches()` call from the SDXL branch, step 6's call to `comfy.sd.load_state_dict_guess_config` triggers it again through this SAM3 wrapper. `ops.mixed_precision_ops` or `_load_quantized_module` read after that point are no longer guaranteed to be unwrapped stock functions.
+- **Required addition to S-2 / S-4 / Phase 1**: change `_safe_load_state_dict_guess_config` so `apply_comfy_quant_int8_patches()` runs **only inside the `is_sam3` branch** (move the call below the SAM3 gate into the SAM3-only section). Include `patches/comfy_quant_int8.py` L3253-3282 in the intended diff scope and verify Gate A global identities before/after an SDXL load via ComfyUI MCP.
+
+### 7.3 Correction to S-3 L192 and Gate D: `_int8_quant_conv_scope` is shared (do NOT delete the shared definitions)
+
+- **Source read (grep)**: `_int8_quant_conv_tls` / `_int8_quant_conv_scope` / `_should_inject_int8_conv` (`patches/comfy_quant_int8.py` L696-716) are also used by non-SD1.5 code:
+  - `nodes/hswq_load_convrot_int8_controlnet.py` L287/L289 and L321/L328
+  - `nodes/hswq_model_patch_loader.py` L343/L357
+  - `nodes/sdxl_convrot_nvfp4/comfy_quant_nvfp4.py` L401/L424
+  - `nodes/zimage_convrot_nvfp4/load_unet.py` L259/L317
+  - `patches/comfy_quant_int8.py` itself at L3641 (`load_unet_hswq_weight_dtype` INT8 path) and L759 (`_patch_checkpoint_loader_simple_int8_scope`).
+- Deleting L696-716 breaks those call sites with ImportError / NameError.
+- **Correction**: remove `with _int8_quant_conv_scope():` **from the SDXL loader path only** (L3733), and keep the shared definitions intact so non-SDXL loads see `_int8_quant_conv_tls.active` unchanged.
+- **Gate D addition (mandatory)**: run regression checks through ComfyUI MCP on production ComfyUI for **ConvRot INT8 ControlNet (`hswq_load_convrot_int8_controlnet.py`), Model Patch loader (`hswq_model_patch_loader.py`), and SDXL ConvRot NVFP4 (`nodes/sdxl_convrot_nvfp4/`)** in addition to the families already listed, confirming they load and run with unchanged behavior.
+
+### 7.4 Correction to S-2 step 7 (`cached_patcher_init` return type)
+
+- **Source read**: `comfy/model_patcher.py` `clone` (L441-444) runs `temp_model_patcher = self.cached_patcher_init[0](*self.cached_patcher_init[1], disable_dynamic=True)` and then `temp_model_patcher[self.cached_patcher_init[2]]`, calling `.get_clone_model_override()` on it. `deepclone_multigpu` (L523-531) likewise indexes `self.cached_patcher_init[2]` and reads `.model`.
+- The previously written `(model_patcher, clip, None, None)` with index `1` yields a `CLIP` wrapper, which has neither `.model` nor `.get_clone_model_override()`, causing `AttributeError`.
+- **Correction**:
+  - Model patcher: register a factory that returns the **`ModelPatcher`** (and handle the `disable_dynamic=True` keyword that core passes at `model_patcher.py` L441).
+  - CLIP patcher: mirror stock `load_checkpoint_clip_patcher` (`comfy/sd.py` L2391-2405) and register `(func, args)` **without an index** whose return value is **`clip.patcher`** (a `ModelPatcher`). Never return a `CLIP` wrapper object where a `ModelPatcher` is expected.
+
+### 7.5 Correction to S-1 item 3 / S-2 step 8 (`complete_clip_text_projection` does not exist)
+
+- **Source read**: `complete_clip_text_projection` does not exist anywhere in the repository. The existing helper is `_complete_sdxl_clip_optional_params(out)` in `nodes/sdxl_convrot_int8/sdxl_clip_quant.py` L170-203.
+- It takes the **loader output tuple `out`**, checks `isinstance(out, (tuple, list))` first, extracts `out[1]` (the `CLIP`), and swallows exceptions with `logger.warning`. Passing a `CLIP` object as written in S-1/S-2 makes `isinstance(out, (tuple, list))` False, so the function returns immediately and **does nothing**.
+- **Correction**: either pass the 4-tuple `out` returned by `load_state_dict_guess_config`, or write a pure SDXL-local helper that takes `clip` and fills a missing `clip_l.transformer.text_projection.weight` with zeros of shape `(hidden, hidden)` (L187-199 logic) **without a silent `except Exception: pass`**. Keep its scope strictly to the passed `clip` instance (Phase 0 read check).
+
+### 7.6 Correction to S-4 / S-5: the "5 log-only wrappers" are not log-only
+
+- **Source read**: `_patch_load_lora_key_counts` (`patches/comfy_quant_int8.py` L2055-2153) replaces `comfy.lora.load_lora` with `load_lora_counted`, which **re-implements the entire `patch_dict` construction instead of delegating to the original function**.
+- Compared with core `comfy/lora.py` L41-104, `load_lora_counted` **omits the `.config` key loop** present at `comfy/lora.py` L94-97 (`if key.endswith(".config"): patch_dict[key] = ("config", (lora[key],))`) and hardcodes `"{}.bias".format(to_load[x][:-len(".weight")])` instead of core `bias_key(...)`.
+- `_patch_model_patcher_lora_logs` (`patches/comfy_quant_int8.py` L1805+) also calls `mp.get_key_weight(self.model, key)` and mutates `_lora_patcher_stats` / `_lora_bake_by_key` on every call.
+- Consequence: these wrappers can change LoRA loading behavior for any family while armed globally, not just log lines. In Gate D, verify LoRA loading behavior (including `.config`-keyed LoRA files if applicable) through ComfyUI MCP on production ComfyUI.
+
+### 7.7 Corrections to Gate A identity list and global-patch enumeration
+
+1. **`LowVramPatch` comparison target**: `_patch_lowvram_patch_float_intermediate` assigns `LowVramPatch.__call__ = __call__` (`patches/comfy_quant_int8.py` L1426). Checking `LowVramPatch` class identity never detects this. Check `comfy.model_patcher.LowVramPatch.__call__` (`is` identity).
+2. **Missing wrapper targets to add to Gate A**:
+   - `comfy.model_patcher.ModelPatcher.patch_weight_to_device` (`_patch_model_patcher_lora_logs`)
+   - `comfy.lora.load_lora` and `comfy.sd.load_lora_for_models` (`_patch_load_lora_key_counts`); Gate A previously listed only `nodes.LoraLoader.load_lora`
+   - `TensorWiseINT8Layout.dequantize` and `TensorWiseINT8Layout.dequantize_embedding` (`__func__` identity), and `_LAYOUT_DISPATCH_TABLE` entries for `torch.ops.aten.linear.default`, `torch.ops.aten.mm.default`, `torch.ops.aten.addmm.default` for `TensorWiseINT8Layout` (`patches/comfy_quant_int8.py` L2540, L2566, L2571-2573), all installed by `_patch_comfy_kitchen_int8_gemm_fallback`.
+3. **Additional `comfy_kitchen` fallback call site omitted in S-4**: `install_int8_option_dispatch()` itself calls `_patch_comfy_kitchen_rms_rope_fallback()` and `_patch_comfy_kitchen_int8_gemm_fallback()` unconditionally at `patches/comfy_quant_int8.py` L3850-3851 (in addition to `__init__.py` L738-739, which also calls `install_int8_option_dispatch` at L740). Account for all these entry points in Phase 1 / Phase 2.
+4. **Additional import-time global patches in `__init__.py` (Gate A baseline context)**: `__init__.py` around L248-300 loads `zimage_fp8_torchcompile.py` from a sibling `ComfyUI-NunchakuFluxLoraStacker/patches` directory via file path and applies global patches to `lumina.modulate`, `lumina.apply_gate`, and `LoraDiff.calculate_weight`. These exist before SDXL loads; Gate A records their identity at baseline and verifies SDXL does not change them (it must not assert they are stock ComfyUI).
+5. **`mm.load_models_gpu` is wrapped by multiple sources**: besides `_patch_load_models_gpu_int8_nunchaku_handoff`, it is wrapped by DisTorch2 (`distorch/distorch_2.py` L227, no restore path) and by Qwen W4A8, Flux1 W4A8, Krea2 and Z-Image bake modules. Gate A compares before/after the SDXL load and records which wrappers were already present at baseline.
+6. **Deletion vs call sites (avoid NameError)**: `_patch_ops_decode_and_conv` and `_patch_checkpoint_loader_simple_int8_scope` are also called from `apply_comfy_quant_int8_patches` (L3389, L3395) and `_hswq_ensure_loader_scope_at_import` (L3918-3934, executed at module import at L3934). Do not delete only the function bodies; either keep the definitions (unused by SDXL) or remove/disable all their call sites together, after Gate D verifies other families via ComfyUI MCP.
+
+### 7.8 Corrections to Gate B procedure and CLIP dtype risk (unmeasured)
+
+- **CLIP unexpected keys are logged at DEBUG**: `comfy/sd.py` L309-310 logs `"clip unexpected"` with `logging.debug`, so an INFO-level ComfyUI run never prints them. To verify zero `clip` unexpected `.comfy_quant` / `.weight_scale` keys, enable DEBUG logging for that MCP run or verify via an Owner-approved ComfyUI MCP inspection path (never a hand-written tensor script).
+- **CLIP `full_precision_mm=True` dtype consistency (unmeasured)**: `SDClipModel` builds `mixed_precision_ops(quant_config, dtype, full_precision_mm=True)` (`sd1_clip.py` L114), and a Linear with `_full_precision_mm=True` runs `weight.dequantize()` then `F.linear` (`ops.py` L1633-1635). `weight.dequantize()` returns dtype `params.orig_dtype` (set from `dtype` passed to `mixed_precision_ops`), while the CLIP patcher sets model compute dtype to float32 (`comfy/sd.py` L287 `set_model_compute_dtype(torch.float32)`). Whether `input.dtype` equals the dequantized weight dtype on every TE forward without a dtype-mismatch `RuntimeError` is **unmeasured by source reading**. Gate B must measure it through ComfyUI MCP on production ComfyUI (setting `te_model_options["dtype"]` explicitly and confirming the match).
+- **`convrot_groupsize` is not uniform (header measured)**: 659 of the 723 `.comfy_quant` entries have `convrot_groupsize: 256` and **64 entries (all in UNet, e.g. `input_blocks.4.1.*`, none in CLIP) have `convrot_groupsize: 64`**. Implementation must read `convrot_groupsize` from each layer's `.comfy_quant` JSON (core `_load_quantized_module` already does, `ops.py` L1453-1455) and never hardcode 256 in local helpers.
+
+### 7.9 `unet unexpected` keys with `model.diffusion_model.` prefix - source-traced explanation (runtime confirmation required via MCP)
+
+- **Source read**: stock `UNETLoader` calls `comfy.sd.load_diffusion_model` -> `load_diffusion_model_state_dict` (`comfy/sd.py` L2544-2639).
+  1. L2570: `convert_old_quants(sd, "", metadata=metadata)` writes `state_dict[f"{k}.comfy_quant"]` for every metadata layer key (`comfy/utils.py` L1526-1530). Metadata keys in this pack are `model.diffusion_model.*` (590 keys, header measured).
+  2. L2574: strips `diffusion_model_prefix` (`model.diffusion_model.`) from `sd`.
+  3. L2577-2578: because `custom_operations` is None, a **second `convert_old_quants(sd, "", metadata)`** runs and **re-inserts `model.diffusion_model.*.comfy_quant`** (metadata keys already contain `model.diffusion_model.`).
+  4. L2635: `model.load_model_weights(new_sd, "", ...)` passes `unet_prefix=""`, so no prefix is stripped; `load_model_weights` (`comfy/model_base.py` L387-400) passes those keys to `load_state_dict` and logs them under `unet unexpected`.
+- This explains the `model.diffusion_model.`-prefixed `unexpected` keys on the stock `UNETLoader` path by code trace (no production run was performed for this trace). Runtime confirmation is still required through ComfyUI MCP logs on the production instance before Gate B is declared passed. S-2's `load_state_dict_guess_config` path with non-None `custom_operations` skips L2454 `convert_old_quants`, so this duplicate insertion does not occur on the S-2 path.
+
+### 7.10 Gate C comparator location
+
+- `hswq/benchmark/` and a trajectory comparator script do **not** exist inside this repository (`ComfyUI-HSWQ-Loader-and-Tools/hswq/` contains only five helper modules). The trajectory comparator lives in the separate `hswq` repository (a different repository / scope). Before running Gate C, obtain the Owner's explicit permission and the exact script path and protocol parameters, and execute the production ComfyUI runs through ComfyUI MCP (no hand-written sampling scripts). Never reduce resolution or steps to save VRAM or time.
+
+### 7.11 Updated Phase 0 read-only checklist additions (no code edits until Owner orders)
+
+- Read `patches/comfy_quant_int8.py` L3253-3282 (SAM3 `load_state_dict_guess_config` wrapper) and include the `apply_comfy_quant_int8_patches()` scoping fix in Phase 1.
+- Read `patches/comfy_quant_int8.py` L2085-2153 against `comfy/lora.py` L41-104 and record the LoRA loading difference (`.config` omission) in Gate D scope.
+- Read `nodes/native_convert_int8.py` L144-192 for the exact Conv2d rotation basis and commit to Option A or Option B from 7.1 above before writing code.
