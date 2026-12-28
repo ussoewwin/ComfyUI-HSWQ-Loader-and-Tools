@@ -5,10 +5,11 @@ Z Image ConvRot NVFP4 is **not** the SDXL TC Linear.forward path.
 TC wrap (``_hswq_nvfp4_full_forward``) destroys SSIM; need stock GEMM + online
 act rotate (``_hswq_nvfp4_convrot_parity``) via ``apply_nvfp4_comfy_parity``.
 
-  - Arm detect/load/LoRA bake with ``zi_comfy_quant_nvfp4.apply_comfy_quant_nvfp4_patches``,
-    then **replace** Linear.forward with comfy_parity (not stacked double-rotate).
-  - INT8 ConvRot: ComfyUI core / kitchen as-is. ``apply_comfy_quant_int8_patches``
-    only for int8_tensorwise load.
+  - Build UNet inside ``zi_local_load.zi_nvfp4_local_load_scope`` so global
+    ``mixed_precision_ops`` / ``_load_quantized_module`` wrappers from other
+    families never mix into ZI NVFP4 TC or parity construction; globals are
+    restored to their exact entry objects on scope exit (no peel required).
+  - INT8 ConvRot: ComfyUI core / kitchen as-is.
 
 All logic under ``nodes/zimage_convrot_nvfp4`` (legacy SDXL ConvRot NVFP4 package retired).
 """
@@ -251,31 +252,23 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
     import folder_paths
     import comfy.sd
 
-    from .zi_comfy_quant_nvfp4 import apply_comfy_quant_nvfp4_patches
     from .zi_nvfp4_forward import reset_nvfp4_lora_log_counters
     from ...patches.comfy_quant_int8 import (
         _int8_quant_conv_scope,
-        apply_comfy_quant_int8_patches,
         reset_int8_lora_log_counters,
         summarize_int8_lora_capability,
-    )
-    from .nvfp4_comfy_parity import (
-        apply_nvfp4_comfy_parity,
-        require_convrot_parity_forward,
     )
     from .nvfp4_lora_bake import (
         install_zimage_nvfp4_lora_bake,
         reset_zimage_nvfp4_lora_bake_log_counters,
     )
+    from .zi_local_load import zi_nvfp4_local_load_scope
 
     unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
-    if not apply_comfy_quant_nvfp4_patches():
-        raise RuntimeError(
-            "[HSWQ NVFP4] Z Image UNet requires NVFP4 detect/load/LoRA bake "
-            "(zi_comfy_quant_nvfp4.apply_comfy_quant_nvfp4_patches)"
-        )
-    if zi_use_tensorcore(unet_path):
+    use_tc = zi_use_tensorcore(unet_path)
+    if use_tc:
         # Keep HSWQ TC (W4A4) forward: calibrated input_scale present.
+        # The TC Linear.forward itself is installed inside zi_nvfp4_local_load_scope.
         from .nvfp4_addmm_patch import register_nvfp4_addmm_handler
 
         register_nvfp4_addmm_handler()
@@ -285,14 +278,10 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
             flush=True,
         )
     else:
-        if not apply_nvfp4_comfy_parity():
-            raise RuntimeError(
-                "[HSWQ NVFP4] Z Image UNet requires comfy_parity "
-                "(stock GEMM + act rotate; not HSWQ TC Linear.forward)"
-            )
-        require_convrot_parity_forward()
-    # Mixed pack: Linear=nvfp4 parity, INT8 = ComfyUI core ConvRot path.
-    apply_comfy_quant_int8_patches()
+        print(
+            "  [HSWQ NVFP4] Z Image: parity (stock GEMM + act rotate) in local load scope",
+            flush=True,
+        )
     if not install_zimage_nvfp4_lora_bake(force=True):
         raise RuntimeError(
             "[HSWQ NVFP4] Z Image UNet requires Dynamic ConvRot NVFP4 LoRA bake"
@@ -312,8 +301,9 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
         f"[HSWQ NVFP4] Loading UNet (ConvRot NVFP4): {unet_name}",
         flush=True,
     )
-    with _int8_quant_conv_scope():
-        model = comfy.sd.load_diffusion_model(unet_path, model_options={})
+    with zi_nvfp4_local_load_scope(use_tc=use_tc):
+        with _int8_quant_conv_scope():
+            model = comfy.sd.load_diffusion_model(unet_path, model_options={})
     try:
         model._hswq_zi_nvfp4_pack = True
         if getattr(model, "model", None) is not None:
