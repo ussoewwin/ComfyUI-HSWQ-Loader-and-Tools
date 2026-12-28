@@ -3262,10 +3262,9 @@ def _patch_load_state_dict_guess_config_int8() -> bool:
             metadata=None,
             disable_dynamic=False,
         ):
-            # Arm sub-patches first
-            apply_comfy_quant_int8_patches()
-
             # Strict SAM3 gate: NEVER affect SDXL, Krea2, ZImage, FLUX, SD1.5, SD3, Wan, etc.
+            # Arm sub-patches ONLY inside the SAM3 branch so non-SAM3 callers of
+            # load_state_dict_guess_config do not re-arm global INT8 wrappers.
             is_sam3 = any(k.startswith("detector.") or "detector.backbone.vision_backbone" in k for k in sd.keys())
             if not is_sam3:
                 return orig_fn(
@@ -3280,6 +3279,8 @@ def _patch_load_state_dict_guess_config_int8() -> bool:
                     metadata=metadata,
                     disable_dynamic=disable_dynamic,
                 )
+
+            apply_comfy_quant_int8_patches()
 
             model_options = dict(model_options) if model_options else {}
             te_model_options = dict(te_model_options) if te_model_options else {}
@@ -3427,6 +3428,7 @@ KREA2_MODEL_FLAG = "_hswq_is_krea2"
 
 _SDXL_FAST_MOD = None
 _SDXL_CLIP_QUANT_MOD = None
+_SDXL_CONV2D_OPS_MOD = None
 
 
 def _load_sdxl_convrot_fast():
@@ -3466,6 +3468,36 @@ def _load_sdxl_clip_quant():
         spec.loader.exec_module(mod)
         _SDXL_CLIP_QUANT_MOD = mod
     return _SDXL_CLIP_QUANT_MOD
+
+
+def _load_sdxl_conv2d_ops():
+    """Load the SDXL-only 4D Conv2d ops module by path WITHOUT registering it
+    in sys.modules, so no other model family ever sees it as an import."""
+    global _SDXL_CONV2D_OPS_MOD
+    if _SDXL_CONV2D_OPS_MOD is None:
+        import importlib.util
+        import os as _os
+
+        repo = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        path = _os.path.join(repo, "nodes", "sdxl_convrot_int8", "sdxl_conv2d_ops.py")
+        spec = importlib.util.spec_from_file_location(
+            "_hswq_sdxl_conv2d_ops_private", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SDXL_CONV2D_OPS_MOD = mod
+    return _SDXL_CONV2D_OPS_MOD
+
+
+def _reload_sdxl_int8_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
+    """cached_patcher_init factory for SDXL MODEL: returns a ModelPatcher."""
+    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device)
+    return out[0]
+
+
+def _reload_sdxl_int8_clip_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
+    """cached_patcher_init factory for SDXL CLIP: returns clip.patcher (a ModelPatcher)."""
+    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device)
+    return out[1].patcher
 
 
 def _model_is_sdxl_unet(model) -> bool:
@@ -3702,60 +3734,146 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None)
 
         model_options = {}
         if is_int8:
-            # Z Image comfy_parity + ZI Dynamic bake must not wrap SDXL INT8.
-            try:
-                from ..nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4 import (
-                    _clear_zimage_parity_contamination_for_sdxl,
-                )
+            # SDXL ConvRot INT8 separation: stock MixedPrecisionOps Linear for UNet and
+            # embedded CLIP, local 4D Conv2d via custom_operations only. No global
+            # apply_comfy_quant_int8_patches(), no arm_sdxl_clip_quant_metadata(), no
+            # _int8_quant_conv_scope(), no Z-Image peel, no pooled-rotate/CUDA graph arm.
+            import json as _json
+            import torch as _torch
+            import comfy.checkpoint_convert as _ckpt_convert
+            import comfy.model_detection as _model_detection
+            import comfy.model_management as _mm
+            import comfy.ops as _comfy_ops
 
-                _clear_zimage_parity_contamination_for_sdxl()
-            except Exception as e:
-                sdxl_logger.warning(
-                    "[SDXL INT8] clear Z Image NVFP4 contamination failed: %s", e
-                )
-            apply_comfy_quant_int8_patches()
-            reset_int8_lora_log_counters()
-            # SDXL-only: make the embedded CLIP consume its ConvRot INT8 metadata
-            # (clip_l + clip_g). Without this the CLIP int8 weights load as fp16
-            # and conditioning collapses. Loaded by path; never imported by other
-            # families.
-            try:
-                _load_sdxl_clip_quant().arm_sdxl_clip_quant_metadata()
-            except Exception as e:
-                sdxl_logger.warning(
-                    "[SDXL INT8] CLIP quant metadata arm failed: %s", e
-                )
+            sd, metadata = comfy.utils.load_torch_file(ckpt_path, return_metadata=True)
+            sd = _ckpt_convert.convert_checkpoint(sd)
+
+            diffusion_model_prefix = _model_detection.unet_prefix_from_state_dict(sd)
+
+            # Legacy packs carrying metadata layers but no embedded .comfy_quant:
+            # run core convert_old_quants locally FIRST, then remap CLIP-G keys.
+            has_embedded_cq = any(k.endswith(".comfy_quant") for k in sd.keys())
+            if (
+                not has_embedded_cq
+                and isinstance(metadata, dict)
+                and "_quantization_metadata" in metadata
+            ):
+                quant_meta = metadata["_quantization_metadata"]
+                try:
+                    qm = _json.loads(quant_meta) if isinstance(quant_meta, str) else quant_meta
+                except Exception:
+                    qm = None
+                if isinstance(qm, dict) and isinstance(qm.get("layers"), dict):
+                    layers_fixed = {}
+                    for lk, lv in qm["layers"].items():
+                        layers_fixed[lk] = {"format": lv} if isinstance(lv, str) else lv
+                    metadata = dict(metadata)
+                    metadata["_quantization_metadata"] = _json.dumps(
+                        {
+                            "format_version": qm.get("format_version", 1),
+                            "layers": layers_fixed,
+                        }
+                    )
+                    sd, metadata = comfy.utils.convert_old_quants(
+                        sd, diffusion_model_prefix, metadata=metadata
+                    )
+
+            clip_quant = _load_sdxl_clip_quant()
+            moved_clipg = clip_quant.remap_sdxl_clipg_companion_keys(sd)
+
+            # Sanity check: UNet .comfy_quant tensors are uint8 JSON with int8_tensorwise
+            # format (fail loudly instead of producing black images).
+            unet_cq_count = 0
+            for k, v in sd.items():
+                if k.startswith(diffusion_model_prefix) and k.endswith(".comfy_quant"):
+                    if not (_torch.is_tensor(v) and v.dtype == _torch.uint8):
+                        raise RuntimeError(
+                            f"[HSWQ INT8][SDXL] {k} is not a uint8 tensor "
+                            f"(type={type(v).__name__}, dtype={getattr(v, 'dtype', None)})"
+                        )
+                    info = _json.loads(v.numpy().tobytes())
+                    if info.get("format") != "int8_tensorwise":
+                        raise RuntimeError(
+                            f"[HSWQ INT8][SDXL] {k} has format={info.get('format')!r}, expected int8_tensorwise"
+                        )
+                    unet_cq_count += 1
+
             sdxl_logger.info(
-                "[SDXL INT8] Loading checkpoint via MixedPrecisionOps "
-                "(int8_tensorwise / comfy_quant): %s",
+                "[SDXL INT8] Loading checkpoint on stock MixedPrecisionOps "
+                "(unet comfy_quant=%d, clip_g remapped=%d): %s",
+                unet_cq_count,
+                moved_clipg,
                 ckpt_name,
             )
-            with _int8_quant_conv_scope():
-                out = comfy.sd.load_checkpoint_guess_config(
-                    ckpt_path,
-                    output_vae=False,
-                    output_clip=True,
-                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
-                    model_options=model_options,
+
+            load_device = model_options.get("load_device", _mm.get_torch_device())
+            model_config = _model_detection.model_config_from_unet(
+                sd, diffusion_model_prefix, metadata=metadata
+            )
+            if model_config is None:
+                raise RuntimeError(
+                    f"[HSWQ INT8][SDXL] model_config_from_unet returned None for {ckpt_name}"
                 )
-            model, clip, _v = out[:3]
+
+            parameters = comfy.utils.calculate_parameters(sd, diffusion_model_prefix)
+            unet_weight_dtype = comfy.utils.weight_dtype(sd, diffusion_model_prefix)
+            if model_config.quant_config is not None:
+                unet_weight_dtype = None
+            unet_dtype = _mm.unet_dtype(
+                model_params=parameters,
+                supported_dtypes=list(model_config.supported_inference_dtypes),
+                weight_dtype=unet_weight_dtype,
+            )
+            manual_cast_dtype = _mm.unet_manual_cast(
+                None, load_device, model_config.supported_inference_dtypes
+            )
+            model_options["dtype"] = unet_dtype
+
+            disabled_formats = _comfy_ops.get_disabled_quant_formats(load_device)
+            unet_ops = _load_sdxl_conv2d_ops().build_sdxl_unet_operations(
+                compute_dtype=manual_cast_dtype if manual_cast_dtype is not None else unet_dtype,
+                disabled_formats=disabled_formats,
+                load_device=load_device,
+            )
+            model_options["custom_operations"] = unet_ops
+
+            te_model_options = {"quantization_metadata": {"mixed_ops": True}}
+
+            out = comfy.sd.load_state_dict_guess_config(
+                sd,
+                output_vae=False,
+                output_clip=True,
+                output_clipvision=False,
+                embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                output_model=True,
+                model_options=model_options,
+                te_model_options=te_model_options,
+                metadata=metadata,
+                disable_dynamic=False,
+            )
+            if not out or out[0] is None:
+                raise RuntimeError(
+                    f"[HSWQ INT8][SDXL] load_state_dict_guess_config returned no model for {ckpt_name}"
+                )
+            model, clip = out[0], out[1]
+            if clip is None or getattr(clip, "patcher", None) is None:
+                raise RuntimeError(
+                    f"[HSWQ INT8][SDXL] load_state_dict_guess_config returned no CLIP for {ckpt_name}"
+                )
+
+            # Keep cached_patcher_init factories returning ModelPatcher objects
+            # (CLIP side returns clip.patcher, never the CLIP wrapper object).
+            model.cached_patcher_init = (
+                _reload_sdxl_int8_patcher,
+                (ckpt_name, weight_dtype, device),
+            )
+            clip.patcher.cached_patcher_init = (
+                _reload_sdxl_int8_clip_patcher,
+                (ckpt_name, weight_dtype, device),
+            )
+
+            clip_quant.complete_clip_text_projection(clip)
             summarize_int8_lora_capability(model)
-            if _model_is_sdxl_unet(model):
-                try:
-                    if not _load_sdxl_convrot_fast()._arm_sdxl_cudagraph(model):
-                        logger.warning(
-                            "[HSWQ INT8][SDXL graph] arm failed (ckpt branch); fallback to pooled-rotate eager path"
-                        )
-                        _load_sdxl_convrot_fast().arm_sdxl_convrot_fast(
-                            model, log_prefix="[SDXL INT8]"
-                        )
-                except Exception as e:
-                    logger.warning(
-                        "[HSWQ INT8][SDXL graph] arm exception (%s); fallback to pooled-rotate eager path", e
-                    )
-                    _load_sdxl_convrot_fast().arm_sdxl_convrot_fast(
-                        model, log_prefix="[SDXL INT8]"
-                    )
             return (model, clip)
 
         if weight_dtype == "fp8_e4m3fn":
