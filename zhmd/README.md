@@ -47,16 +47,6 @@ HSWQ 是面向扩散 UNet 的高保真量化方案。当前公开的 HSWQ 工作
 <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/main/logo.png" width="400">
 </p>
 
-## 通用工作流要求：VRAM 清理（适用于所有 HSWQ 模型与节点）
-
-> [!IMPORTANT]
-> **所有 HSWQ 工作流的强制要求（ConvRot INT8 / Hybrid ConvRot NVFP4）：**
-> 在使用任何 HSWQ 模型或节点（SDXL 检查点、UNet 加载器、ControlNet、Model Patch 等）的工作流中，**务必在工作流末尾放置来自 [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) 的 General Purge VRAM V2，并开启其 `HSWQ` 开关**。
->
-> 若工作流中使用了 **Model Patch Loader**（例如用于 ControlNet / 特征投影器的 HSWQ Model Patch Loader），还**必须同时将 General Purge VRAM V2 的 `clear_model_patches`（清理模型补丁）开关保持开启（ON）**。
->
-> 此要求**不局限于某个单一加载器或节点**，而是**贯穿所有 HSWQ 运行的通用必备要求**。HSWQ 残留的 GPU/host 内存、NVFP4 运行时执行池、Tensor Core 工作区以及 CUDA graphs 无法被 ComfyUI 的常规模型卸载机制完全释放。若工作流末尾缺少该清理节点，在第一次生成之后的后续生成中可能会直接报错失败（例如 `quantize_nvfp4` / `PyCapsule` / `pooled TC path failed`）。
-
 ## 安装
 
 ### 快速安装
@@ -117,13 +107,12 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 
 - **输入**：
   - `ckpt_name`：`models/checkpoints` 目录下的检查点文件名
-  - `weight_dtype`：精度模式 — `default`（自动识别 / FP16）、`SDXL ConvRot INT8` 或 `SD1.5 ConvRot INT8`
+  - `weight_dtype`：精度模式 — `SDXL ConvRot INT8` 或 `SD1.5 ConvRot INT8`
   - `device`：目标执行设备（`cuda:0`、`cuda:1` 等）
 - **输出**：仅 MODEL 与 CLIP；如需解码请连接独立的 VAE 加载器
 - **分类**：Loaders（`loaders`）
 - **兼容性**：仅支持使用 [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的模型
 - **INT8 + LoRA**：关于 INT8 LoRA 烘焙及 Status 状态日志详情，请参阅 [`zhmd/HSWQ_INT8_AND_LORA_TECHNICAL_GUIDE.md`](zhmd/HSWQ_INT8_AND_LORA_TECHNICAL_GUIDE.md)
-- **VRAM 清理（通用 HSWQ 必备要求）**：如上方通用工作流要求所述，在所有 HSWQ 运行中，请务必在工作流末尾放置来自 [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) 的 **General Purge VRAM V2**，并开启其 **`HSWQ`** 开关。
 
 ### HSWQ UNet Loader
 
@@ -143,8 +132,6 @@ git clone https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools ~/ComfyUI/c
 本加载器**不**内置 Triton accelerate 开关。INT8 Linear 的速度由 **ComfyUI + `comfy_kitchen`**（`int8_linear`：cuda → triton → eager）负责。本扩展保留 INT8 **加载兼容** 补丁（Conv2d / LoRA / ControlLora / handoff）以及 `nodes/nvfp4/` 下的 **NVFP4** UNet 补丁。
 
 - **Z Image / ZIT Hybrid ConvRot NVFP4 兼容性**：**仅限**由 [https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) 量化的 UNet 包
-
-- **VRAM 清理（通用 HSWQ 必备要求）**：与上方通用工作流要求相同 —— 针对所有 HSWQ INT8 与 NVFP4 运行，请在工作流末尾放置来自 [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) 的 **General Purge VRAM V2** 并开启 **`HSWQ`**。
 
 ### HSWQ UNet Loader (DisTorch2)
 
@@ -302,7 +289,6 @@ ComfyUI 加载器节点，用于支持 **CPU offload** 与 **ConvRot INT8** 的*
 - **分类**：加载器 (`loaders`)
 - **配合原生应用节点**：`QwenImageDiffsynthControlnet` / `ZImageFunControlnet` / `USOStyleReference`
 - **`cpu_offload` 作用域**：仅在 Z-Image Fun ControlNet 路径中完全端到端生效（通过 `patches/model_patch_cpu_offload.py`）；Qwen block-wise 与 SigLIP 投影器应用节点不作补丁
-- **VRAM 清理（`clear_model_patches`）**：使用本加载器时，请务必确保工作流末尾的 **General Purge VRAM V2** 不仅开启 **`HSWQ`**，同时还将 **`clear_model_patches`** 设为 **ON**，以彻底释放常驻的模型补丁内存，避免后续生成中的显存泄漏与 OOM
 
 ### HSWQ Ultimate SD Upscale
 

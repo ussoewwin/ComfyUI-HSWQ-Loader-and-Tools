@@ -47,16 +47,6 @@ Upstream HSWQ validation (reference): quality is gated by the **deterministic la
 <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/main/logo.png" width="400">
 </p>
 
-## Universal Workflow Requirement: VRAM Purge (All HSWQ Models & Nodes)
-
-> [!IMPORTANT]
-> **Mandatory for all HSWQ workflows (ConvRot INT8 / Hybrid ConvRot NVFP4)**:
-> In any workflow using HSWQ models or nodes (SDXL checkpoints, UNet loaders, ControlNet, Model Patches, etc.), **always place General Purge VRAM V2 from [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) at the very end of your workflow and enable its `HSWQ` toggle**.
->
-> If your workflow uses the **Model Patch Loader** (e.g. HSWQ Model Patch Loader for ControlNet / feature projectors), you **must also turn ON `clear_model_patches` (Model Patch purge)** on the General Purge VRAM V2 node.
->
-> This is **not specific to any single loader or node**, but is a **universal requirement across all HSWQ operations**. HSWQ residual GPU/host memory, NVFP4 runtime execution pools, Tensor Core workspaces, and CUDA graphs are not fully released by ComfyUI's generic model unload routines. Without this purge node at the end of the workflow, subsequent runs (such as generating a second image) can fail with errors such as `quantize_nvfp4`, `PyCapsule`, or `pooled TC path failed`.
-
 ## Installation
 
 ### Quick Install
@@ -117,13 +107,12 @@ Both **SDXL ConvRot INT8** and **SD1.5 ConvRot INT8** are **supported only for m
 
 - **Inputs**:
   - `ckpt_name`: Checkpoint filename under `models/checkpoints`
-  - `weight_dtype`: Precision mode — `default` (auto-detect / FP16), `SDXL ConvRot INT8`, or `SD1.5 ConvRot INT8`
+  - `weight_dtype`: Precision mode - `SDXL ConvRot INT8` or `SD1.5 ConvRot INT8`
   - `device`: Target execution device (`cuda:0`, `cuda:1`, etc.)
 - **Outputs**: `MODEL` and `CLIP` only; pair with a separate VAE loader node for decoding
 - **Category**: `loaders`
 - **Compatibility**: Only checkpoints quantized using [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
 - **INT8 + LoRA**: For INT8 LoRA bake / Status logging details, see `md/HSWQ_INT8_AND_LORA_TECHNICAL_GUIDE.md`
-- **VRAM Purge (Universal HSWQ Requirement)**: Always place **General Purge VRAM V2** from [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) at the end of the workflow and enable its **`HSWQ`** toggle.
 
 ### HSWQ UNet Loader
 
@@ -143,8 +132,6 @@ Standard ComfyUI UNet loader wrapper for diffusion models under `diffusion_model
 This loader does **not** ship an in-node Triton accelerate toggle. INT8 Linear speed is left to **ComfyUI + `comfy_kitchen`** (`int8_linear`: cuda → triton → eager). This extension keeps INT8 **load compatibility** patches (Conv2d / LoRA / ControlLora / handoff) and the **NVFP4** UNet patches under `nodes/nvfp4/`.
 
 - **Z Image / ZIT Hybrid ConvRot NVFP4 compatibility**: **Only** UNet packs quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
-
-- **VRAM purge (Universal HSWQ requirement)**: Same universal requirement as above — place **General Purge VRAM V2** ([ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager)) at the end of the workflow with its **`HSWQ`** toggle turned on for all HSWQ runs.
 
 ### HSWQ UNet Loader (DisTorch2)
 
@@ -302,7 +289,6 @@ Ported from [`ComfyUI-NunchakuFluxLoraStacker`](https://github.com/ussoewwin/Com
 - **Category**: Loaders (`loaders`)
 - **Apply with stock apply nodes**: `QwenImageDiffsynthControlnet` / `ZImageFunControlnet` / `USOStyleReference`
 - **`cpu_offload` scope**: fully honored end-to-end only for the Z-Image Fun ControlNet path (via `patches/model_patch_cpu_offload.py`); the Qwen block-wise and SigLIP projector apply nodes are not patched
-- **VRAM purge (`clear_model_patches`)**: When using this loader, always ensure **`clear_model_patches`** is turned **ON** (along with **`HSWQ`**) on **General Purge VRAM V2** at the end of the workflow to completely release resident model patch memory and avoid VRAM leaks/OOM on subsequent runs
 
 ### HSWQ Ultimate SD Upscale
 
