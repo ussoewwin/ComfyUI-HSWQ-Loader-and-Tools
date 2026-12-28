@@ -1,12 +1,4 @@
-"""Wire Z Image UNet ConvRot NVFP4 without regressing the product loader.
-
-ComfyUI runs this before the custom-node ``__init__.py``. We keep a reference to
-the *original* ``comfy_quant_nvfp4.load_unet_nvfp4_weight_dtype`` (INT8 protect +
-disable_dynamic + LoRA bake + stock GEMM + act rotate), then optionally rebind
-the module attribute to ``nodes.zimage_convrot_nvfp4.load_unet`` which *delegates* to that
-saved original ? never to the rebound name (that would recurse).
-
-SDXL ``load_checkpoint_sdxl_nvfp4_weight_dtype`` is left unchanged.
+"""Prestartup hooks (ControlNet INT8 retrofit, DiT quant lock, fast-disk).
 
 Do NOT insert this package root onto ``sys.path``. That shadows ComfyUI's top-level
 ``nodes`` module and crashes startup with::
@@ -34,65 +26,11 @@ del _ilu, _os, _utf8_patch_spec, _utf8_patch_mod
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 
-_PATCHED = False
-_PATCHING = False
 _CTRL_PATCHED = False
 _CTRL_PATCHING = False
 _ORIG_IMPORT = builtins.__import__
-_PRODUCT_LOAD_UNET = None
 _DIT_LOCK_PATCHED = False
 _DIT_LOCK_PATCHING = False
-
-
-def _zimage_load_module():
-    """Resolve zimage load only via the already-imported HSWQ package prefix."""
-    for name in list(sys.modules):
-        if not name.endswith("nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4"):
-            continue
-        pkg = name[: -len(".nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4")]
-        if not pkg:
-            continue
-        return importlib.import_module(f"{pkg}.nodes.zimage_convrot_nvfp4.load_unet")
-    raise ImportError(
-        "comfy_quant_nvfp4 not in sys.modules yet "
-        "(cannot import nodes.zimage_convrot_nvfp4 without shadowing ComfyUI nodes)"
-    )
-
-
-def _try_patch() -> bool:
-    global _PATCHED, _PATCHING, _PRODUCT_LOAD_UNET
-    if _PATCHED or _PATCHING:
-        return _PATCHED
-    _PATCHING = True
-    try:
-        try:
-            zl = _zimage_load_module()
-        except Exception:
-            return False
-        for name, mod in list(sys.modules.items()):
-            if not (
-                name.endswith("nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4")
-                or name.endswith(".comfy_quant_nvfp4")
-                or name == "comfy_quant_nvfp4"
-            ):
-                continue
-            if not hasattr(mod, "load_unet_nvfp4_weight_dtype"):
-                continue
-            # Save product implementation *before* rebind (avoid recursion).
-            _PRODUCT_LOAD_UNET = mod.load_unet_nvfp4_weight_dtype
-            zl._PRODUCT_LOAD_UNET = _PRODUCT_LOAD_UNET
-            mod.load_unet_nvfp4_weight_dtype = zl.load_unet_nvfp4_weight_dtype
-            _PATCHED = True
-            print(
-                "[HSWQ NVFP4] UNet ConvRot NVFP4 -> nodes.zimage_convrot_nvfp4 "
-                "(delegates to saved product: GEMM + act rotate + int8 + LoRA bake + "
-                "disable_dynamic)",
-                flush=True,
-            )
-            return True
-        return False
-    finally:
-        _PATCHING = False
 
 
 def _patch_controlnet_int8() -> bool:
@@ -240,11 +178,6 @@ def _import(name, globals=None, locals=None, fromlist=(), level=0):
         or (str(name) == "comfy" and any(str(x) == "controlnet" for x in (fromlist or ())))
     ):
         _patch_controlnet_int8()
-    if not _PATCHED and not _PATCHING and "comfy_quant_nvfp4" in str(name):
-        _try_patch()
-    elif not _PATCHED and not _PATCHING and fromlist:
-        if any("comfy_quant_nvfp4" in str(x) for x in fromlist):
-            _try_patch()
     if not _FASTDISK_INSTALLED and not _FASTDISK_INSTALLING:
         _mem = sys.modules.get("comfy.memory_management")
         if _mem is not None and hasattr(_mem, "read_tensor_file_slice_into"):
@@ -253,11 +186,6 @@ def _import(name, globals=None, locals=None, fromlist=(), level=0):
 
 
 builtins.__import__ = _import
-print(
-    "[HSWQ NVFP4] prestartup: Z Image ConvRot NVFP4 product path armed",
-    flush=True,
-)
-_try_patch()
 
 
 # --- ComfyUI v0.38 fast-disk support -----------------------------------------

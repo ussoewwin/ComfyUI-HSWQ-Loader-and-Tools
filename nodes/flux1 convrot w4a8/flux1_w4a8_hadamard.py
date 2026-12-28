@@ -5,7 +5,7 @@ Owns this package's delta (no other family's package shares it):
   - ``clear_hadamard_global_caches`` (Method 2c / parity clear)
   - storage-ok gating inside ``build_hadamard`` / ``_h4``
 
-The SDXL package keeps its own copy under ``nodes/sdxl_convrot_nvfp4``.
+The retired SDXL NVFP4 package is no longer part of this repository.
 """
 from __future__ import annotations
 

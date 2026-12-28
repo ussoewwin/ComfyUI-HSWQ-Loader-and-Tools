@@ -10,8 +10,7 @@ act rotate (``_hswq_nvfp4_convrot_parity``) via ``apply_nvfp4_comfy_parity``.
   - INT8 ConvRot: ComfyUI core / kitchen as-is. ``apply_comfy_quant_int8_patches``
     only for int8_tensorwise load.
 
-All logic under ``nodes/zimage_convrot_nvfp4``. Does not edit the SDXL legacy
-package ``nodes/sdxl_convrot_nvfp4``.
+All logic under ``nodes/zimage_convrot_nvfp4`` (legacy SDXL ConvRot NVFP4 package retired).
 """
 from __future__ import annotations
 
@@ -20,11 +19,10 @@ import os
 import sys
 
 # ZI/Krea UNet dropdown ONLY — never share the SDXL Checkpoint Loader string.
-# SDXL legacy package (nodes/sdxl_convrot_nvfp4) NVFP4_WEIGHT_DTYPE == "ConvRot NVFP4" (separate being).
+# Retired SDXL legacy package used "ConvRot NVFP4" (separate being, never shared).
 ZI_NVFP4_WEIGHT_DTYPE = "Z Image ConvRot NVFP4"
 
 _DISPATCH_INSTALLED = False
-_INSTALL_HOOKED = False
 
 logger = logging.getLogger(__name__)
 
@@ -326,20 +324,6 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
     return (model,)
 
 
-def _attach_to_comfy_quant_module() -> None:
-    """Expose this loader on comfy_quant_nvfp4 so prestartup can bind it."""
-    for name, mod in list(sys.modules.items()):
-        if not (
-            name.endswith("nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4")
-            or name.endswith(".comfy_quant_nvfp4")
-            or name == "comfy_quant_nvfp4"
-        ):
-            continue
-        cur = getattr(mod, "load_unet_nvfp4_weight_dtype", None)
-        if cur is None or cur is load_unet_nvfp4_weight_dtype:
-            mod.load_unet_nvfp4_weight_dtype = load_unet_nvfp4_weight_dtype
-
-
 def install_zimage_nvfp4_unet_dispatch(node_class_mappings=None) -> bool:
     """Wrap HSWQFP8E4M3UNetLoader for weight_dtype ConvRot NVFP4.
 
@@ -404,34 +388,5 @@ def install_zimage_nvfp4_unet_dispatch(node_class_mappings=None) -> bool:
     return True
 
 
-def _hook_nvfp4_install_for_unet_dispatch() -> None:
-    """When package ``__init__`` runs SDXL NVFP4 install, also wrap Z Image UNet."""
-    global _INSTALL_HOOKED
-    if _INSTALL_HOOKED:
-        return
-    for name, mod in list(sys.modules.items()):
-        if not (
-            name.endswith("nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4")
-            or name.endswith(".comfy_quant_nvfp4")
-            or name == "comfy_quant_nvfp4"
-        ):
-            continue
-        prev = getattr(mod, "install_nvfp4_option_dispatch", None)
-        if prev is None or getattr(prev, "_hswq_zi_unet_hook", False):
-            continue
-
-        def install_nvfp4_option_dispatch(node_class_mappings, _prev=prev):
-            ok = _prev(node_class_mappings)
-            install_zimage_nvfp4_unet_dispatch(node_class_mappings)
-            return ok
-
-        install_nvfp4_option_dispatch._hswq_zi_unet_hook = True  # type: ignore[attr-defined]
-        mod.install_nvfp4_option_dispatch = install_nvfp4_option_dispatch
-        _INSTALL_HOOKED = True
-        return
-
-
-# Import-time: register on comfy_quant; hook SDXL install so UNet wrap runs after INT8.
-_attach_to_comfy_quant_module()
-_hook_nvfp4_install_for_unet_dispatch()
+# Import-time: register Z Image UNet NVFP4 dispatch directly (no legacy bridge).
 install_zimage_nvfp4_unet_dispatch()

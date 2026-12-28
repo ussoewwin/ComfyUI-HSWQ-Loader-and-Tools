@@ -14,7 +14,7 @@ and LoRA strength breaks. Structure mirrors nodes/zimage_nvfp4/nvfp4_lora_bake.p
   - load_models_gpu wrap stamp: ``_hswq_krea2_int8_gpu_bake(_ver)``
   - baked-key registry: ``_hswq_krea2_int8_baked_keys`` / ``_hswq_krea2_int8_baked_uuid``
 
-Does **not** edit ``nodes/sdxl_convrot_nvfp4`` (SDXL), ``nodes/zimage_convrot_nvfp4`` (Z Image) or
+Does **not** edit ``nodes/zimage_convrot_nvfp4`` (Z Image) or
 ``patches/comfy_quant_int8``. Runtime only.
 """
 from __future__ import annotations

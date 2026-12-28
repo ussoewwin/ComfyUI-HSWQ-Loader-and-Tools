@@ -1,11 +1,11 @@
 """Z Image Hadamard helpers (Distorch-safe cache) for ConvRot + act rotation.
 
-Owns the ZI delta that must not live in ``nodes/sdxl_convrot_nvfp4`` (SDXL legacy TC product):
+Owns the ZI delta that belonged to the retired SDXL legacy TC stack:
   - ``_tensor_storage_ok`` / poisoned-storage rejection
   - ``clear_hadamard_global_caches`` (Method 2c / parity clear)
   - storage-ok gating inside ``build_hadamard`` / ``_h4``
 
-SDXL TC uses the 3.3.0 stock module ``nodes/sdxl_convrot_nvfp4/nvfp4_hadamard.py``.
+SDXL TC module (retired legacy 3.3.0 stack) is not used.
 """
 from __future__ import annotations
 

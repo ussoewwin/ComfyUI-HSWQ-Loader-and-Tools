@@ -866,9 +866,8 @@ def _model_has_int8_quantized_weights(model) -> bool:
     Nunchaku SVDQ / Z-Image / Lumina2 modules often use int8 storage; a false
     positive here arms Dynamic.load INT8 LoRA bake and can Abort those paths.
 
-    SDXL ConvRot NVFP4 (Checkpoint Loader dropdown ``ConvRot NVFP4``):
-      bake must see NVFP4 Linear QT so ``patch_weight_to_device`` runs
-      nodes/sdxl_convrot_nvfp4 ConvRot convert/set_weight (3.3.0 SDXL path).
+    SDXL ConvRot NVFP4 (retired legacy dropdown ``ConvRot NVFP4``):
+      legacy note: bake had to see NVFP4 Linear QT so ``patch_weight_to_device`` ran.
 
     Z Image ConvRot NVFP4 (UNet dropdown ``Z Image ConvRot NVFP4``):
       do not treat as the SDXL bake path — see ``_model_is_zimage_nvfp4_parity``.
@@ -1493,7 +1492,7 @@ def _bake_int8_patches_on_dynamic_patcher(patcher, device_to) -> int:
     if _model_is_nunchaku_svdq(getattr(patcher, "model", None)):
         return 0
     # Absolute branch: Z Image / Krea parity packs use zimage_nvfp4 bake only.
-    # Never apply the SDXL (3.3.0 nodes/sdxl_convrot_nvfp4) Dynamic bake to them.
+    # Never apply the retired SDXL (3.3.0) Dynamic bake to them.
     if _model_is_zimage_nvfp4_parity(getattr(patcher, "model", None)):
         return 0
     if getattr(patcher, "_hswq_krea2_int8_pack", False) or getattr(
@@ -1533,7 +1532,7 @@ def _bake_int8_patches_on_dynamic_patcher(patcher, device_to) -> int:
             # 0.30.2: weight may be Parameter(QuantizedTensor) - unwrap for isinstance check
             weight_inner = weight.data if hasattr(weight, "data") else weight
             # SDXL path (3.3.0): bake all comfy_quant QuantizedTensor — never bare int8.
-            # NVFP4 Linear uses nodes/sdxl_convrot_nvfp4 ConvRot convert/set_weight.
+            # NVFP4 Linear uses the legacy ConvRot convert/set_weight path.
             # Z Image path never reaches here (parity early-return above).
             if not isinstance(weight_inner, QuantizedTensor):
                 continue
@@ -3577,11 +3576,23 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
         # from the previous Z Image run, arming _hswq_int8_convrot on Krea2 INT8 ConvRot
         # layers and installing forward_parity (online act rotate) on every Linear.
         try:
-            from ..nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4 import (
-                _clear_zimage_parity_contamination_for_sdxl,
+            import comfy.ops as _ops
+
+            from ..nodes.zimage_convrot_nvfp4.nvfp4_comfy_parity import (
+                peel_non_product_nvfp4_ops,
+                restore_nvfp4_tc_product_stack,
+            )
+            from ..nodes.zimage_convrot_nvfp4.nvfp4_lora_bake import (
+                uninstall_zimage_nvfp4_lora_bake,
+            )
+            from ..nodes.zimage_convrot_nvfp4.zi_nvfp4_forward import (
+                peel_all_nvfp4_linear_lora_bake,
             )
 
-            _clear_zimage_parity_contamination_for_sdxl()
+            restore_nvfp4_tc_product_stack()
+            peel_non_product_nvfp4_ops(_ops)
+            uninstall_zimage_nvfp4_lora_bake()
+            peel_all_nvfp4_linear_lora_bake(_ops.mixed_precision_ops().Linear)
         except Exception as e:
             logging.warning(
                 "[HSWQ INT8] clear Z Image NVFP4 contamination for Krea2/DiT failed: %s", e
