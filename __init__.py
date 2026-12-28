@@ -721,12 +721,12 @@ try:
 except Exception as e:
     logger.exception("[HSWQ INT8] install_int8_option_dispatch: %s", e)
 
-# After INT8 dispatch: NVFP4 ckpts also have int8 Conv markers; NVFP4 must win first.
+# Z Image ConvRot NVFP4 UNet dispatch (retired SDXL ConvRot NVFP4 loader dispatch removed).
 try:
-    from .nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4 import install_nvfp4_option_dispatch
-    install_nvfp4_option_dispatch(NODE_CLASS_MAPPINGS)
+    from .nodes.zimage_convrot_nvfp4.load_unet import install_zimage_nvfp4_unet_dispatch
+    install_zimage_nvfp4_unet_dispatch(NODE_CLASS_MAPPINGS)
 except Exception as e:
-    logger.exception("[HSWQ NVFP4] install_nvfp4_option_dispatch: %s", e)
+    logger.exception("[HSWQ NVFP4] install_zimage_nvfp4_unet_dispatch: %s", e)
 
 # After INT8 / NVFP4: Flux1 hybrid ConvRot W4A8 packs also carry int8_tensorwise
 # protect layers, so this dispatch must sit outermost and claim them before the
