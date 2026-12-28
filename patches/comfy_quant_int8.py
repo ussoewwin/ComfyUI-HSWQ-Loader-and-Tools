@@ -17,7 +17,6 @@ Applied from ComfyUI-HSWQ-Loader-and-Tools so ComfyUI core updates do not wipe i
 from __future__ import annotations
 
 import contextlib
-import inspect
 import json
 import logging
 import os
@@ -2221,6 +2220,7 @@ def _patch_load_lora_key_counts() -> bool:
 _COMFY_KITCHEN_INT8_FALLBACK_PATCHED = False
 _STOCK_CK_SNAPSHOT = None
 _STOCK_PLAIN_INT8_FLAG = "_hswq_stock_plain_int8"
+_STOCK_PLAIN_INT8_TE_FLAG = "_hswq_stock_plain_int8_te"
 
 
 def _capture_stock_comfy_kitchen_int8() -> None:
@@ -2262,16 +2262,18 @@ def _capture_stock_comfy_kitchen_int8() -> None:
 
 @contextlib.contextmanager
 def _stock_plain_int8_ck_scope():
-    """Run a stock-loaded plain INT8 model forward on pristine comfy_kitchen INT8 functions.
+    """Run a scoped forward on pristine comfy_kitchen INT8 functions.
 
     Restores only the comfy_kitchen entries wrapped by _patch_comfy_kitchen_int8_gemm_fallback
-    for the duration of this model's own apply_model call, then restores the exact previous
-    global objects in finally (never peels other families).
+    for the duration of the scoped call, then restores the exact previous global objects in
+    finally (never peels other families).
     """
     snap = _STOCK_CK_SNAPSHOT
     if snap is None:
         yield
         return
+
+    import inspect as _inspect
 
     ck_cuda = snap["ck_cuda"]
     ck_int8 = snap["ck_int8"]
@@ -2280,8 +2282,8 @@ def _stock_plain_int8_ck_scope():
 
     saved = {
         "ck_cuda_int8_linear": ck_cuda.int8_linear,
-        "layout_dequantize": inspect.getattr_static(layout_cls, "dequantize"),
-        "layout_dequantize_embedding": inspect.getattr_static(layout_cls, "dequantize_embedding"),
+        "layout_dequantize": _inspect.getattr_static(layout_cls, "dequantize"),
+        "layout_dequantize_embedding": _inspect.getattr_static(layout_cls, "dequantize_embedding"),
         "dispatch": {},
         "ck_int8_linear_handle": getattr(ck_int8, "_handle_int8_linear_tensorwise", None),
         "ck_int8_mm_handle": getattr(ck_int8, "_handle_int8_mm_tensorwise", None),
@@ -2318,8 +2320,69 @@ def _stock_plain_int8_ck_scope():
                 table[top].pop(layout_cls, None)
 
 
-def _attach_stock_plain_int8_apply_scope(base_model) -> None:
-    """Wrap only this BaseModel instance's apply_model in the stock comfy_kitchen scope."""
+def _install_stock_plain_int8_te_isolation() -> None:
+    """Isolate Krea2 / MOSS TE encode from the global comfy_kitchen INT8 fallback patch.
+
+    Tags only cond_stage_model of clip_type KREA2 or MOSS_IMAGE loaded through load_clip
+    (kept across CLIP.clone()). Non-target TEs never enter the scope.
+    """
+    try:
+        import comfy.sd as _csd
+    except Exception as e:
+        logger.debug("[HSWQ INT8] stock plain INT8 TE isolation import failed: %s", e)
+        return
+
+    clip_cls = getattr(_csd, "CLIP", None)
+    if clip_cls is not None and hasattr(clip_cls, "encode_from_tokens_scheduled"):
+        cur_enc = clip_cls.encode_from_tokens_scheduled
+        if not getattr(cur_enc, "_hswq_stock_plain_int8_te_encode", False):
+            def encode_from_tokens_scheduled(self, *args, **kwargs):
+                cm = getattr(self, "cond_stage_model", None)
+                if getattr(cm, _STOCK_PLAIN_INT8_TE_FLAG, False):
+                    with _stock_plain_int8_ck_scope():
+                        return cur_enc(self, *args, **kwargs)
+                return cur_enc(self, *args, **kwargs)
+
+            encode_from_tokens_scheduled._hswq_stock_plain_int8_te_encode = True
+            encode_from_tokens_scheduled._hswq_stock_plain_int8_te_orig = cur_enc
+            clip_cls.encode_from_tokens_scheduled = encode_from_tokens_scheduled
+
+    cur_load_clip = getattr(_csd, "load_clip", None)
+    if callable(cur_load_clip) and not getattr(cur_load_clip, "_hswq_stock_plain_int8_te_loader", False):
+        def load_clip(*args, **kwargs):
+            out = cur_load_clip(*args, **kwargs)
+            clip_type = kwargs.get("clip_type", args[2] if len(args) > 2 else None)
+            try:
+                ctype_cls = _csd.CLIPType
+                target_types = {ctype_cls.KREA2, ctype_cls.MOSS_IMAGE}
+            except Exception:
+                target_types = set()
+            if clip_type in target_types and out is not None:
+                cm = getattr(out, "cond_stage_model", None)
+                if cm is not None:
+                    try:
+                        setattr(cm, _STOCK_PLAIN_INT8_TE_FLAG, True)
+                    except Exception:
+                        pass
+            return out
+
+        load_clip._hswq_stock_plain_int8_te_loader = True
+        load_clip._hswq_stock_plain_int8_te_orig = cur_load_clip
+        _csd.load_clip = load_clip
+
+
+def _attach_stock_plain_int8_model_isolation(model) -> None:
+    """Attach an instance-local apply_model scope so only this DiT model uses pristine ck ops.
+
+    Needed when LoRA is attached: with weight_function non-empty, MixedPrecisionOps.Linear
+    dequantizes weights through CastBiasWeightContext, which otherwise routes through the
+    global TensorWiseINT8Layout.dequantize wrapper. Only this instance uses the scope.
+    """
+    setattr(model, _STOCK_PLAIN_INT8_FLAG, True)
+    base_model = getattr(model, "model", None)
+    if base_model is None:
+        return
+    setattr(base_model, _STOCK_PLAIN_INT8_FLAG, True)
     orig = getattr(base_model, "apply_model", None)
     if orig is None or getattr(orig, "_hswq_stock_plain_int8_scope", False):
         return
@@ -3771,11 +3834,7 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
         with _stock_int8_unet_load_scope():
             model = comfy.sd.load_diffusion_model(unet_path, model_options={})
         try:
-            setattr(model, _STOCK_PLAIN_INT8_FLAG, True)
-            _base_model = getattr(model, "model", None)
-            if _base_model is not None:
-                setattr(_base_model, _STOCK_PLAIN_INT8_FLAG, True)
-                _attach_stock_plain_int8_apply_scope(_base_model)
+            _attach_stock_plain_int8_model_isolation(model)
         except Exception as _iso_err:
             logger.warning("[HSWQ INT8] stock plain INT8 runtime isolation attach failed: %s", _iso_err)
     elif is_int8:
@@ -4101,6 +4160,7 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
 
     # Arm only the Blackwell rms_rope safety fallback here; INT8 GEMM fallback is not armed by import/dispatch.
     _patch_comfy_kitchen_rms_rope_fallback()
+    _install_stock_plain_int8_te_isolation()
 
     # Patches install only inside load_unet_hswq_weight_dtype /
     # load_checkpoint_sdxl_hswq_weight_dtype when INT8 is actually loaded.
