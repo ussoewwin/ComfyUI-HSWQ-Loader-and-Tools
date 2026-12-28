@@ -73,7 +73,11 @@ def _stock_mixed_precision_ops():
             and not getattr(cur, "_hswq_int8_ops_ver", None)
         ):
             return cur
-        nxt = getattr(cur, "_hswq_orig_mixed_precision_ops", None) or getattr(cur, "__wrapped__", None)
+        nxt = (
+            getattr(cur, "_hswq_orig_mixed_precision_ops", None)
+            or getattr(cur, "_hswq_nvfp4_orig_mp", None)
+            or getattr(cur, "__wrapped__", None)
+        )
         if not callable(nxt):
             break
         cur = nxt
@@ -373,6 +377,21 @@ def build_sdxl_unet_operations(compute_dtype, disabled_formats=None, load_device
     )
     unet_ops.Conv2d = _quantized_conv2d_class(unet_ops.Conv2d, compute_dtype, disabled_formats)
     return unet_ops
+
+
+def build_sdxl_clip_operations(compute_dtype):
+    """Build stock MixedPrecisionOps for the embedded CLIP directly from stock function.
+
+    Matches S-1 (quant_config={"mixed_ops": True}, full_precision_mm=True) without
+    calling the global comfy.ops.mixed_precision_ops attribute, which non-SDXL
+    families may wrap globally.
+    """
+    stock_mp = _stock_mixed_precision_ops()
+    return stock_mp(
+        quant_config={"mixed_ops": True},
+        compute_dtype=compute_dtype,
+        full_precision_mm=True,
+    )
 
 
 __all__ = ["build_sdxl_unet_operations"]

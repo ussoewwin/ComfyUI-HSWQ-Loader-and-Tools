@@ -144,14 +144,8 @@ try:
 except Exception:
     logger.exception("ControlLora INT8 dequant patch failed to install")
 
-# comfy_kitchen INT8 unaligned-GEMM fallback (SAM3 boxRPB_embed_x K=2 etc.):
-# dequantize non-multiple-of-4 layers to float instead of crashing.
-try:
-    from .patches.comfy_quant_int8 import _patch_comfy_kitchen_int8_gemm_fallback
-    if not _patch_comfy_kitchen_int8_gemm_fallback():
-        logger.warning("comfy_kitchen INT8 unaligned GEMM fallback not installed")
-except Exception:
-    logger.exception("comfy_kitchen INT8 unaligned GEMM fallback failed to install")
+# Phase 2 separation: comfy_kitchen INT8 GEMM fallback is not armed at import.
+# Families that need it (SAM3, NVFP4, W4A8, Krea2) arm it at their own load via apply_comfy_quant_int8_patches().
 
 # SAM3 / SAM3.1 ConvRot INT8 load handling: CLIP language_backbone key remap
 # + standard-loader routing, so stock ComfyUI SAM3 nodes work with INT8 ckpts.
@@ -720,10 +714,8 @@ try:
         install_int8_option_dispatch,
         install_int8_controlnet_dispatch,
         _patch_comfy_kitchen_rms_rope_fallback,
-        _patch_comfy_kitchen_int8_gemm_fallback,
     )
     _patch_comfy_kitchen_rms_rope_fallback()
-    _patch_comfy_kitchen_int8_gemm_fallback()
     install_int8_option_dispatch(NODE_CLASS_MAPPINGS)
     install_int8_controlnet_dispatch()
 except Exception as e:

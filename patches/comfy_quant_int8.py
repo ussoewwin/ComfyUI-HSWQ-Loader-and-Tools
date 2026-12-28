@@ -3837,7 +3837,14 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None)
             )
             model_options["custom_operations"] = unet_ops
 
-            te_model_options = {"quantization_metadata": {"mixed_ops": True}}
+            # Build CLIP ops from the resolved stock mixed_precision_ops directly so other
+            # families global wrappers on comfy.ops.mixed_precision_ops never touch SDXL CLIP.
+            te_dtype = _mm.text_encoder_dtype(load_device)
+            te_model_options = {
+                "quantization_metadata": {"mixed_ops": True},
+                "dtype": te_dtype,
+                "custom_operations": _load_sdxl_conv2d_ops().build_sdxl_clip_operations(te_dtype),
+            }
 
             out = comfy.sd.load_state_dict_guess_config(
                 sd,
@@ -3965,9 +3972,8 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
     if not isinstance(node_class_mappings, dict):
         return False
 
-    # Always arm kitchen safety fallbacks (GEMM + Blackwell rms_rope) to prevent C++ aborts.
+    # Arm only the Blackwell rms_rope safety fallback here; INT8 GEMM fallback is not armed by import/dispatch.
     _patch_comfy_kitchen_rms_rope_fallback()
-    _patch_comfy_kitchen_int8_gemm_fallback()
 
     # Patches install only inside load_unet_hswq_weight_dtype /
     # load_checkpoint_sdxl_hswq_weight_dtype when INT8 is actually loaded.
@@ -4032,21 +4038,3 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
         sdxl_cls.load_checkpoint = load_checkpoint
 
     return True
-
-def _hswq_ensure_loader_scope_at_import() -> None:
-    """Import-time install of the stock CheckpointLoaderSimple INT8 conv scope.
-
-    Without this, an SDXL INT8 checkpoint loaded via the stock CheckpointLoaderSimple
-    node goes through comfy's pick_operations -> mixed_precision_ops with no Conv2d
-    class injected (scope closed). v0.44's stock MixedPrecisionOps has no Conv2d, so
-    the int8 weights load as raw int8 values cast to fp16 and the model converts the
-    forward to inf/NaN (black images). Scoped explicitly to SDXL/SD1.5-style INT8
-    packs; Krea2/DiT/MOSS load paths are untouched.
-    """
-    try:
-        _patch_checkpoint_loader_simple_int8_scope()
-    except Exception:
-        pass
-
-
-_hswq_ensure_loader_scope_at_import()
