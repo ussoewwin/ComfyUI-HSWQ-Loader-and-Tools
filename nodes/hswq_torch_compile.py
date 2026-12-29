@@ -49,6 +49,109 @@ _INDUCTOR_COMFY_HARDENED = False
 _INT8_OPAQUE_PATCHED = False
 _LINEAR_INPUT_ACT_OPAQUE_PATCHED = False
 _MALLOC_GRAPH_OFF_KEY = "hswq.torch_compile.malloc_graph_off"
+_CAST_EAGER_SCOPE_KEY = "hswq.torch_compile.cast_eager_scope"
+_DISABLED_FN_CACHE: dict = {}
+
+# Weight-loading / prefetch helpers that perform Python-side state updates and
+# buffer-view writes. They run eagerly (untraced by dynamo, same arithmetic and
+# effects) ONLY inside this model's compiled call scope and are restored to the
+# exact entry objects afterwards.
+_CAST_EAGER_SCOPE_TARGETS = (
+    ("comfy.ops", "cast_modules_with_vbar"),
+    ("comfy.ops", "resolve_cast_module_with_vbar"),
+    ("comfy.model_management", "cast_to_gathered"),
+    ("comfy.memory_management", "read_tensor_file_slice_into"),
+    ("comfy.model_prefetch", "make_prefetch_queue"),
+    ("comfy.model_prefetch", "prefetch_queue_pop"),
+    ("comfy.model_prefetch", "malloc_graph_begin"),
+    ("comfy.model_prefetch", "malloc_graph_end"),
+)
+
+
+def _disabled_callable(fn):
+    wrapped = _DISABLED_FN_CACHE.get(id(fn))
+    if wrapped is None or getattr(wrapped, "__wrapped__", None) is not fn:
+        wrapped = torch._dynamo.disable(fn)
+        _DISABLED_FN_CACHE[id(fn)] = wrapped
+    return wrapped
+
+
+def _apply_cast_eager_scope_wrapper(m) -> None:
+    """Run weight-cast / prefetch helpers eagerly during this model's call only."""
+    import importlib
+    from comfy.patcher_extension import WrappersMP
+
+    resolved = []
+    for mod_name, attr_name in _CAST_EAGER_SCOPE_TARGETS:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        fn = getattr(mod, attr_name, None)
+        if callable(fn):
+            resolved.append((mod, attr_name, _disabled_callable(fn)))
+
+    def _hswq_cast_eager_scope_wrapper(executor, *args, **kwargs):
+        saved = []
+        try:
+            for mod, attr_name, wrapped in resolved:
+                saved.append((mod, attr_name, getattr(mod, attr_name)))
+                setattr(mod, attr_name, wrapped)
+            return executor(*args, **kwargs)
+        finally:
+            for mod, attr_name, orig in reversed(saved):
+                setattr(mod, attr_name, orig)
+
+    m.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, _CAST_EAGER_SCOPE_KEY)
+    m.add_wrapper_with_key(WrappersMP.APPLY_MODEL, _CAST_EAGER_SCOPE_KEY, _hswq_cast_eager_scope_wrapper)
+
+
+def _is_moss_image_model(diffusion_model) -> bool:
+    """True only for ComfyUI's MOSS-Image DiT instance with a callable _forward."""
+    if diffusion_model is None or not callable(getattr(diffusion_model, "_forward", None)):
+        return False
+    try:
+        from comfy.ldm.moss_image.model import MOSSImage
+    except Exception:
+        return False
+    return isinstance(diffusion_model, MOSSImage)
+
+
+def _apply_moss_whole_model_compile(m, diffusion_model, compile_kwargs) -> None:
+    """MOSS-Image whole_model: compile MOSSImage._forward only (wrappers stay eager).
+
+    MOSSImage.forward runs the DIFFUSION_MODEL wrapper chain (e.g. EasyCache, whose
+    is_past_end_timestep calls Tensor.item()). Compiling only the bound _forward on
+    this model's instance keeps wrapper logic eager and avoids wrapper Graph breaks.
+    """
+    from comfy.patcher_extension import WrappersMP
+    from comfy_api.torch_helpers import torch_compile as _tc
+
+    m.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, _tc.COMPILE_KEY)
+    compiled_forward = torch.compile(diffusion_model._forward, **compile_kwargs)
+
+    def _hswq_moss_inner_compile_wrapper(executor, *args, **kwargs):
+        had_instance_attr = "_forward" in diffusion_model.__dict__
+        original = diffusion_model.__dict__.get("_forward")
+        diffusion_model._forward = compiled_forward
+        try:
+            return executor(*args, **kwargs)
+        finally:
+            if had_instance_attr:
+                diffusion_model._forward = original
+            else:
+                diffusion_model.__dict__.pop("_forward", None)
+
+    m.add_wrapper_with_key(
+        WrappersMP.APPLY_MODEL, _tc.COMPILE_KEY, _hswq_moss_inner_compile_wrapper
+    )
+    m.model_options[_tc.TORCH_COMPILE_KWARGS] = {
+        "backend": compile_kwargs.get("backend"),
+        "options": None,
+        "mode": compile_kwargs.get("mode"),
+        "fullgraph": compile_kwargs.get("fullgraph"),
+        "dynamic": compile_kwargs.get("dynamic"),
+    }
 
 
 def _configure_inductor_for_comfy() -> None:
@@ -377,10 +480,14 @@ class HSWQTorchCompileModel:
 
         compile_kwargs = _build_compile_kwargs(backend, mode, fullgraph, bool(dynamic))
         try:
-            set_torch_compile_wrapper(model=m, keys=compile_key_list, **compile_kwargs)
+            if compile_scope == "whole_model" and _is_moss_image_model(diffusion_model):
+                _apply_moss_whole_model_compile(m, diffusion_model, compile_kwargs)
+            else:
+                set_torch_compile_wrapper(model=m, keys=compile_key_list, **compile_kwargs)
         except Exception as e:
             raise RuntimeError("HSWQ TorchCompile failed") from e
 
+        _apply_cast_eager_scope_wrapper(m)
         _apply_malloc_graph_off_wrapper(m)
         logger.info(
             "[HSWQ TorchCompile] applied keys=%d backend=%s mode=%s fullgraph=%s dynamic=%s",
