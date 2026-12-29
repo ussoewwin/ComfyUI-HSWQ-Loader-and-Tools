@@ -7,9 +7,10 @@
 
 ## Overview
 
-**v3.8.5 has two main themes:**
+**v3.8.5 has three main themes:**
 1. **Plain ConvRot INT8 for DiT packs (Krea2 / MOSS-Image) runs on stock ComfyUI ops and stock LoRA, isolated from other families' global INT8 patches.** The retired custom Krea2 ConvRot INT8 package (`nodes/krea2_convrot_int8/`, 4 files, 1,434 lines) has been removed. Plain `int8_tensorwise` + `convrot` packs without Conv2d layers now load through `comfy.sd.load_diffusion_model` on stock `mixed_precision_ops`, and their text encoder and DiT inference run inside a narrow scope that uses pristine comfy_kitchen INT8 callables - **without peeling or disabling any global wrappers belonging to other model families**.
 2. **`HSWQ UNet Loader (DisTorch2)` now runs DisTorch2 CPU block placement and working LoRA at the same time - on plain ConvRot INT8 packs and on HSWQ hybrid packs.** DisTorch2 (MultiGPU's virtual-VRAM placement, which assigns specific transformer blocks to `cpu` RAM) previously ran with working LoRA only on plain INT8 after intermediate attempts, and **never worked with HSWQ hybrid packs** (`Z Image ConvRot NVFP4`, `QwenImage ConvRot W4A8`, `Flux1 ConvRot W4A8`). This release fixes both. On Z Image NVFP4 (TC), Qwen Image W4A8 and Flux1 W4A8, LoRA now works under real CPU offload, and removing LoRA returns the exact pre-LoRA image (`max_diff = 0`).
+3. **`HSWQ Torch Compile` first-run crashes on MOSS-Image / plain ConvRot INT8 under DynamicVRAM are fixed.** Previously, running a `Moody-Vivid-Mix` MOSS-Image ConvRot INT8 pack with `HSWQ Torch Compile` (`compile_scope="whole_model"`) on DynamicVRAM failed during its **first compilation after process start** with `AssertionError: aot_autograd() does not yet handle input mutations on views with different dtypes.` - which `HSWQSampler` silently caught and turned into a fallback noise image while reporting `status=success`. It now completes all 30 steps and produces clean images **while keeping DynamicVRAM active** and without affecting other model families (see section 5).
 
 **Acceptance criterion for DisTorch2 here (explicitly fixed by the Owner):**
 > *"`diff=0` is not the essence." "Even if it becomes a different image, what matters is that LoRA works and produces a beautiful image." "With CPU offload it is not supposed to be the same image."*
@@ -22,6 +23,7 @@ Accordingly, the DisTorch2 tests below are judged by **three measured conditions
 | **Fixed** | Plain ConvRot INT8 TE and DiT isolated from global INT8 monkey-patches via scoped restoration of pristine comfy_kitchen INT8 callables and family-tagged TE / model scopes (no global peeling, no TE device change) | `patches/comfy_quant_int8.py` |
 | **Fixed** | DisTorch2 CPU offload with working LoRA on plain ConvRot INT8: direct non-dynamic load (`disable_dynamic=True`), real `qdata` + `scale` byte sizing for quotas | `nodes/hswq_unet_distorch2.py`, `patches/comfy_quant_int8.py`, `distorch/distorch_2.py` |
 | **Fixed** | DisTorch2 CPU offload with working family LoRA on HSWQ hybrids (Z Image NVFP4 TC, Qwen Image W4A8, Flux1 W4A8): load once inside family scope as non-dynamic, model-local pre-placement residual bake hooks, `state_dict()` byte sizing, patcher-aware residual ownership | `nodes/hswq_unet_distorch2.py`, `distorch/distorch_2.py`, `nodes/zimage_convrot_nvfp4/load_unet.py`, `nodes/qwen image convrot w4a8/qwen_w4a8_load_unet.py`, `nodes/qwen image convrot w4a8/qwen_w4a8_lora_bake.py`, `nodes/flux1 convrot w4a8/flux1_w4a8_load_unet.py`, `nodes/flux1 convrot w4a8/w4a8_lora_bake.py` |
+| **Fixed** | `HSWQ Torch Compile` first-run crashes on MOSS-Image / plain ConvRot INT8 under DynamicVRAM: scoped eager execution of weight-cast / prefetch helpers (restored in `finally`) and `MOSSImage._forward`-only compilation for MOSS `whole_model` (wrappers stay eager), all while keeping DynamicVRAM active | `nodes/hswq_torch_compile.py` |
 | **Docs** (release repo docs) | README updated for current DisTorch2 behaviour and Z Image NVFP4 TC path; `changelog.md` and `zhmd/CHANGELOG.md` v3.8.5 entry added | `README.md`, `changelog.md`, `zhmd/CHANGELOG.md` |
 
 ---
@@ -272,7 +274,81 @@ The `hswq_bake` widget default is `True` (`ON`).
 
 ---
 
-## 5. Measured Results
+## 5. Fixed: HSWQ Torch Compile First-run Crashes on MOSS-Image Under DynamicVRAM
+
+`nodes/hswq_torch_compile.py` (`HSWQ Torch Compile` / `HSWQTorchCompileModel`) itself had not been touched in the DisTorch2 or plain INT8 commits earlier in this release, but its design relied on older ComfyUI weight-loading behaviour that no longer holds on ComfyUI 0.50.0 with DynamicVRAM.
+
+### 5.1 Symptom and reproduction on production ComfyUI (MCP)
+
+Reported failure log and a controlled fresh-boot reproduction matched 1:1:
+- Model: `Moody-Vivid-Mix-V3_hswq_r128_1off_s23_convrot_int8.safetensors` (`int8_tensorwise`, loaded via `HSWQFP8E4M3UNetLoader` - the plain ConvRot INT8 branch on stock `mixed_precision_ops`).
+- `HSWQ Torch Compile`: `backend="inductor"`, `mode="max-autotune-no-cudagraphs"`, `fullgraph=false`, `dynamic=false`, `dynamo_cache_size_limit=64`, `force_parameter_static_shapes=true`, `compile_scope="whole_model"`, `disable_dynamic_vram=false`.
+- With EasyCache and Flash Attention 2, plus three MOSS LoRAs (`weight_slider` -3.0, `waist_slider` -3.0, `Moss-RealismEnhancer` 1.0) and `HSWQSampler` (img2img `denoise=0.75`, `steps=30`, `cfg=2.4`).
+- **What actually happened in the failed runs:** `status` in `/api/history` was reported as `success`, but the log contained:
+  ```
+  torch._dynamo hit config.recompile_limit (64)
+     function: 'torch_dynamo_resume_in_read_tensor_file_slice_into_at_56' (comfy\memory_management.py:56)
+     last reason: ... tensor 'tensor' size mismatch at index 0. expected 4, actual 16
+  [HSWQSampler] common_ksampler raised; returning fallback latent
+  AssertionError: aot_autograd() does not yet handle input mutations on views with different dtypes.
+  ```
+  `HSWQSampler` catches any exception inside `common_ksampler` and returns a fallback latent; `VAEDecode` then decodes that un-denoised noise into a picture. A user watching only the workflow's final `success` status can miss that sampling failed completely.
+- **When it happens:** On the **very first prompt of a freshly started ComfyUI process** (the model is still `ModelPatcherDynamic` under DynamicVRAM, `5268MB Staged`, and weights are being faulted/read from safetensors file slices into shared cast buffers during the first forward). Subsequent runs on an already warmed process in the same session did not hit this assertion in MCP tests, so reproducing it reliably requires a fresh process (tested via `Manager reboot` with queue 0/0).
+
+### 5.2 A/B isolation of the real cause
+
+Two fresh-boot first-job runs on unmodified code isolated the cause:
+
+| Fresh-boot first job | Log outcome |
+| --- | --- |
+| EasyCache **ON**, FA-2 **ON**, LoRAs **ON**, `whole_model` compile | `[0/0] Graph break from Tensor.item()` inside EasyCache's `is_past_end_timestep` (`nodes_easycache.py:231`) **plus** `read_tensor_file_slice_into` `recompile_limit (64)` -> `AssertionError: aot_autograd() does not yet handle input mutations on views with different dtypes.` (69.90 s, `EasyCache - skipped 0/30`) |
+| EasyCache **OFF**, FA-2 **OFF**, LoRAs **ON**, `whole_model` compile | **No Graph break**, but the **exact same** `read_tensor_file_slice_into` `recompile_limit (64)` -> same `AssertionError: aot_autograd() ... views with different dtypes` (66.73 s) |
+
+**Conclusion:** EasyCache is an extra wrapper-level Graph-break contributor on MOSS, but **the direct cause of the crash is the DynamicVRAM weight-cast and prefetch machinery being traced into the compiled `diffusion_model` graph**.
+
+Why it triggers this specific PyTorch assertion:
+- `cast_bias_weight` on a VBAR-managed Linear runs `comfy.ops.cast_modules_with_vbar` (VBAR faults, pin management, `cast_to_gathered` -> `read_tensor_file_slice_into` DMA file reads) and `resolve_cast_module_with_vbar`, which creates views of different dtypes over shared `xfer_dest` / `cast_dest` buffers via `comfy.memory_management.interpret_gathered_like` and writes into them with `post_cast.copy_(pre_cast)` (plus LoRA / `requantize_from_float` weight rewrites).
+- When dynamo traces all of this inside `whole_model` compilation, those shared buffer views enter AOTAutograd as graph inputs, and one of them is mutated in place. PyTorch's `merge_view_inputs` (`torch/_functorch/_aot_autograd/runtime_wrappers.py` L2336-2339) explicitly rejects mutating inputs that alias the same storage with different dtypes and raises this `AssertionError`.
+- Additional code-history finding: `nodes/hswq_torch_compile.py` had dedicated helpers for exactly these hazards in December 2025 commits (`_apply_moss_inner_forward_compile` for EasyCache graph breaks, and `torch._dynamo.disable` wrappers for weight-cast / prefetch helpers), but commit `d16d6e7` removed them (-419 lines) to avoid leaving permanent global patches on shared `comfy.ops` load paths. Also, the node's remaining `comfy_kitchen.int8_linear` opaque patch wraps the top-level Python function `comfy_kitchen.int8_linear`, whereas current stock `TensorWiseINT8Layout` Linear calls `torch.ops.comfy_kitchen.int8_linear` (a `torch.library.custom_op` designed as an entry point for `torch.compile`).
+
+### 5.3 The fix (scoped, non-permanent, DynamicVRAM-preserving)
+
+All changes are confined to `nodes/hswq_torch_compile.py` (+108 / -1 lines). No loader, INT8 kernel, or `distorch_2.py` files were modified, and **DynamicVRAM is never disabled**.
+
+1. **Scoped eager weight-cast / prefetch wrapper (`_apply_cast_eager_scope_wrapper`)**:
+   - Registered on `WrappersMP.APPLY_MODEL` of the model being compiled by this node, with its own key (`hswq.torch_compile.cast_eager_scope`) so re-applying the node never stacks duplicate wrappers.
+   - While `executor(*args, **kwargs)` (the model's inference / compiled trace) is running, **only these 8 module attributes** are temporarily swapped to `torch._dynamo.disable(...)` wrappers:
+     - `comfy.ops.cast_modules_with_vbar`
+     - `comfy.ops.resolve_cast_module_with_vbar`
+     - `comfy.model_management.cast_to_gathered`
+     - `comfy.memory_management.read_tensor_file_slice_into`
+     - `comfy.model_prefetch.make_prefetch_queue`
+     - `comfy.model_prefetch.prefetch_queue_pop`
+     - `comfy.model_prefetch.malloc_graph_begin`
+     - `comfy.model_prefetch.malloc_graph_end`
+   - `finally` restores **the exact original function objects** (saved before substitution, restored in reverse order).
+   - The `torch._dynamo.disable` wrappers are **created once per original function and cached** in `_DISABLED_FN_CACHE` so their object identity is stable across steps - preventing identity-based guard failures and recompilations.
+   - **Why this is safe for other model families:** `torch._dynamo.disable(fn)` executes `fn` with identical arguments, return values and side effects (pure eager execution); it changes no numbers, no casting flags, and no memory cleanup. Outside this model's `APPLY_MODEL` call, the global attributes are byte-for-byte the original functions.
+
+2. **`MOSSImage._forward`-only compilation for MOSS `whole_model` (`_apply_moss_whole_model_compile`)**:
+   - Applied **only** when `compile_scope == "whole_model"` and `_is_moss_image_model(diffusion_model)` (`isinstance(diffusion_model, MOSSImage)` and a callable `_forward`).
+   - Compiles `torch.compile(diffusion_model._forward, **compile_kwargs)` and, inside a `WrappersMP.APPLY_MODEL` wrapper (using ComfyUI's own `torch.compile` wrapper key), temporarily sets `diffusion_model._forward` on this instance to `compiled_forward` during `executor(...)` and restores the exact previous instance state in `finally`.
+   - Result: `MOSSImage.forward` and its `DIFFUSION_MODEL` wrapper chain (EasyCache etc.) stay **eager**, so `.item()` no longer causes graph breaks inside compilation, and EasyCache's own skip logic works normally.
+   - Non-MOSS `whole_model` and **all** `per_block` paths keep using stock `set_torch_compile_wrapper` unchanged (both now also benefit from the scoped weight-cast wrapper above).
+
+### 5.4 Measured results (production ComfyUI via ComfyUI MCP)
+
+| Test | Condition | Result |
+| --- | --- | --- |
+| Before fix - fresh boot job 1 (A) | EasyCache + FA-2 + 3 LoRAs + `whole_model`, `Moody-Vivid-Mix` ConvRot INT8 | Failed: `recompile_limit (64)` + `AssertionError` -> fallback latent, 69.90 s |
+| Before fix - fresh boot job 1 (B) | Same but EasyCache & FA-2 off | Failed: `recompile_limit (64)` + same `AssertionError` -> fallback latent, 66.73 s |
+| **After fix - fresh boot job 1** | Manager reboot after sync; **identical workflow** (same seed, 30 steps, 3.5 MP `VAEEncode` `denoise=0.75`, EasyCache, FA-2, 3 LoRAs, `whole_model`) | **`success` (genuine run), 30/30 steps completed, `Prompt executed in 141.71 seconds`** (30 steps in ~71 s). **0 Graph breaks, 0 `recompile_limit` warnings, 0 exceptions / 0 fallbacks.** EasyCache logged `skipped 16/30 steps (2.14x speedup)`. Output PNG visually inspected: **clean, detailed silver-hair school-uniform girl under cherry blossoms** (not noise). |
+| Non-interference right after compiled run | Immediately run Krea2 Plain INT8 (`krea-detail-enhancer` LoRA 0.5) **without** `HSWQ Torch Compile` | `success` (35.1 s), clean photorealistic output identical in quality to pre-fix baselines. Proves `finally` restoration leaves all cast functions pristine for other families. |
+| `per_block` path | MOSS-Image ConvRot INT8 + `compile_scope="per_block"` (uses stock `set_torch_compile_wrapper` + the scoped cast wrapper) | `success` (`applied keys=42`, 33.27 s for 8 steps). Clean visually verified image. |
+
+---
+
+## 6. Measured Results
 
 ### 5.1 Test environment
 
@@ -321,7 +397,7 @@ Every run above logged `DisTorch loading completed.` and a non-empty CPU row in 
 
 ---
 
-## 6. Out of Scope, Limitations and Usage Notes (Explicit)
+## 7. Out of Scope, Limitations and Usage Notes (Explicit)
 
 The following boundaries are explicit product decisions or untested areas - nothing below is claimed as supported:
 
@@ -344,7 +420,7 @@ The following boundaries are explicit product decisions or untested areas - noth
 
 ---
 
-## 7. Files Changed
+## 8. Files Changed
 
 | File | Change summary |
 | --- | --- |
@@ -360,12 +436,13 @@ The following boundaries are explicit product decisions or untested areas - noth
 | `nodes/qwen image convrot w4a8/qwen_w4a8_lora_bake.py` | Record `_hswq_w4a8_res_patcher_ref` (weakref) when `baked_keys` is non-empty |
 | `nodes/flux1 convrot w4a8/flux1_w4a8_load_unet.py` | `disable_dynamic` parameter in loader and dispatch; patcher-aware pre-placement residual hook on `disable_dynamic=True` (using `flux1_w4a8_forward` and `w4a8_lora_bake` of the Flux1 package) |
 | `nodes/flux1 convrot w4a8/w4a8_lora_bake.py` | Record `_hswq_w4a8_res_patcher_ref` (weakref) when `baked_keys` is non-empty |
+| `nodes/hswq_torch_compile.py` | Scoped eager wrapper (`_apply_cast_eager_scope_wrapper`) for weight-cast / prefetch functions with `finally` restoration; MOSS-Image `whole_model` compiles `MOSSImage._forward` only (`_apply_moss_whole_model_compile`) |
 | `README.md` | Updated DisTorch2 and Z Image NVFP4 (TC) documentation to current behaviour and verified scope |
-| `changelog.md` / `zhmd/CHANGELOG.md` | Added Version 3.8.5 entries (EN / ZH) with release-notes link |
+| `changelog.md` / `zhmd/CHANGELOG.md` | Added Version 3.8.5 entries (EN / ZH) with release-notes link, including the `HSWQ Torch Compile` fix entry |
 
 ---
 
-## 8. Compatibility and Links
+## 9. Compatibility and Links
 
 - **Node names and existing workflow inputs are unchanged.** `HSWQUNetLoaderDisTorch2` keeps its exact widget list (`unet_name`, `weight_dtype` = `default` / `int8_tensorwise` / `Z Image ConvRot NVFP4` / `Flux1 ConvRot W4A8` / `QwenImage ConvRot W4A8`, `hswq_bake` default `true`, plus `compute_device`, `virtual_vram_gb`, `donor_device`, `expert_mode_allocations`, `eject_models`).
 - **Normal (non-DisTorch2) loaders are behaviourally unchanged:** all `disable_dynamic` parameters default to `False`, so `HSWQFP8E4M3UNetLoader` and `HSWQCheckpointLoader` build the same `ModelPatcherDynamic` and run the same LoRA paths as in v3.8.4.
@@ -387,6 +464,8 @@ The following boundaries are explicit product decisions or untested areas - noth
     - `18523f7` - Use stock DynamicVRAM load for plain INT8 packs in DisTorch2 loader *(superseded intermediate step; see Compatibility notes)*
     - `5bbbe6c` - Enable DisTorch2 CPU offload with working LoRA on plain INT8 packs
     - `bc63aed` - Enable DisTorch2 CPU offload and LoRA on HSWQ hybrid packs
+    - `e191738` - Fix HSWQ Torch Compile first-run crashes under DynamicVRAM and add its changelog entry
   - Documentation commits:
     - `005e5ee` - Update README DisTorch2 and Z Image NVFP4 docs to match current loaders
     - `66f5301` - Add the v3.8.5 changelog entry
+    - `17b4739` - docs(release): add v3.8.5 release notes (EN body + ZH note)
