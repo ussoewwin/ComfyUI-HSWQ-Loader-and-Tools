@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.6
+
+- 修复：**旧式非 zip pickle 格式的 upscale 模型恢复可加载 —— PyTorch 2.16 的 weights_only 强制拒绝 4x-UltraSharp.pth 等旧 .pth 文件** —— `comfy.utils.load_torch_file` 对所有非 safetensors 文件强制 `torch.load(weights_only=True)`，在 PyTorch 2.16 上该设置会以 `UnpicklingError: Cannot use weights_only=True with a checkpoint that is not in the zipfile format` 拒绝 PyTorch 1.6 之前的非 zip pickle 格式 checkpoint，导致此前一直可正常加载的 upscale 模型在 stock `UpscaleModelLoader` 中突然失败。新增 `patches/upscale_pth_compat.py`（由 `__init__.py` 安装）恢复旧行为，范围严格限定：仅对位于 `upscale_models` 目录下的非 safetensors 文件生效 —— checkpoint、LoRA、CLIP、VAE 及所有 `.safetensors` 加载完全不受影响。总是先以不变参数原样调用原加载器；仅当该次调用因 weights_only 报错被拒绝时，才以 `torch.load(..., weights_only=False)` 重试一次，并按核心加载器相同的单键 `state_dict` 展开处理，每次重试都会输出日志（`[HSWQ UpscaleCompat] ...`）。本机生产 ComfyUI 实测：`4x-UltraSharp.pth`、`4x_NMKD-Siax_200k.pth`、`4x_NMKD-Superscale-SP_178000_G.pth`、`8xNMKDSuperscale_150000G.pt`（旧式非 zip）与 `4x-ClearRealityV1.pth`（zip）全部经 stock `UpscaleModelLoader` + `ImageUpscaleWithModel` 加载并以预期输出尺寸成功 upscale。
+- 查看 [发布说明 v3.8.6](v3.8.6.md)。
+
 ## Version 3.8.5
 
 - 移除：**删除已废止的 Krea2 ConvRot INT8 专用模块，普通 DiT ConvRot INT8 改走 ComfyUI stock 加载路径** —— 删除整个 `nodes/krea2_convrot_int8/` 目录（4 个文件：`__init__.py`、`comfy_quant_int8_krea2.py`、`int8_forward.py`、`int8_lora_bake.py`）。在 `patches/comfy_quant_int8.py` 中，`load_unet_hswq_weight_dtype` 的普通 `int8_tensorwise` + `convrot`（仅 BF16/FP16 保护的 Linear、无 Conv2d）分支不再调用 Krea2 专用的 `apply_comfy_quant_int8_patches`、LoRA bake/forward 钩子和 `_hswq_krea2_int8_pack` 标签，也不再运行 Z-Image 污染剥离；改为在 `_stock_int8_unet_load_scope()` 内通过 `comfy.sd.load_diffusion_model` 加载，在 stock `mixed_precision_ops` 上运行并使用 stock LoRA。同时从 `patches/hswq_purge_rearm.py` 移除 `krea2_int8` / `krea2_bake_flag` 家族条目，并清理 Flux1 与 Qwen W4A8 forward 模块 docstring 中指向已废止模块的引用。
