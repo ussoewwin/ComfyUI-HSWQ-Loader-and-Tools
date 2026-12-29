@@ -125,7 +125,7 @@ def _packed_shape_critical_key_of(unet_path: str):
     return None
 
 
-def load_unet_w4a8_weight_dtype(unet_name, weight_dtype, **kwargs):
+def load_unet_w4a8_weight_dtype(unet_name, weight_dtype, disable_dynamic=False, **kwargs):
     """Load a ConvRot W4A8 UNet pack through comfy.sd with the residual arm."""
     import folder_paths
     import comfy.sd
@@ -137,13 +137,45 @@ def load_unet_w4a8_weight_dtype(unet_name, weight_dtype, **kwargs):
     reset_w4a8_forward_stats()
     reset_w4a8_lora_bake_log_counters()
     _console(f"[HSWQ W4A8] Loading UNet (ConvRot W4A8): {unet_name}")
-    model = comfy.sd.load_diffusion_model(unet_path, model_options={})
+    model = comfy.sd.load_diffusion_model(
+        unet_path, model_options={}, disable_dynamic=bool(disable_dynamic)
+    )
     try:
         model._hswq_w4a8_pack = True
         if getattr(model, "model", None) is not None:
             model.model._hswq_w4a8_pack = True
     except Exception:  # noqa: BLE001 - tagging is advisory
         pass
+
+    if disable_dynamic and getattr(model, "model", None) is not None:
+        model.model._hswq_distorch2_quant_size = True
+        # mm.load_models_gpu already runs the W4A8 residual bake even on non-dynamic
+        # patchers, whereas DisTorch2's new_partially_load skips ModelPatcher.load.
+        # Before block placement, keep residuals already baked for this exact
+        # patcher; only clear and re-bake when residuals belong to another patcher.
+        import weakref
+        from .flux1_w4a8_forward import clear_w4a8_residuals
+        from .w4a8_lora_bake import bake_w4a8_patches_on_patcher
+
+        def _hswq_distorch2_w4a8_pre_load(patcher):
+            model_inner = getattr(patcher, "model", None)
+            if model_inner is None:
+                return
+            ref = getattr(model_inner, "_hswq_w4a8_res_patcher_ref", None)
+            if ref is not None and ref() is patcher:
+                return
+            clear_w4a8_residuals(model_inner)
+            bake_w4a8_patches_on_patcher(patcher)
+            model_inner._hswq_w4a8_res_patcher_ref = weakref.ref(patcher)
+
+        inner = model.model
+        hooks = list(getattr(inner, "_hswq_distorch2_pre_load_hooks", None) or [])
+        if not any(
+            getattr(h, "_hswq_w4a8_distorch2_hook", None) == "flux1" for h in hooks
+        ):
+            _hswq_distorch2_w4a8_pre_load._hswq_w4a8_distorch2_hook = "flux1"
+            hooks.append(_hswq_distorch2_w4a8_pre_load)
+            inner._hswq_distorch2_pre_load_hooks = hooks
     # The bake runs at patcher load, so the counters are still zero here; the
     # real bake result is printed by the bake hook and the forward evidence.
     logger.info(
@@ -185,7 +217,10 @@ def install_flux1_w4a8_unet_dispatch(node_class_mappings=None) -> bool:
         if weight_dtype in fp8:
             return prev(self, unet_name, weight_dtype, **kwargs)
         if weight_dtype == W4A8_WEIGHT_DTYPE:
-            return load_unet_w4a8_weight_dtype(unet_name, weight_dtype)
+            return load_unet_w4a8_weight_dtype(
+                unet_name, weight_dtype,
+                disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
+            )
         import folder_paths
 
         if weight_dtype == "default":
@@ -193,7 +228,10 @@ def install_flux1_w4a8_unet_dispatch(node_class_mappings=None) -> bool:
                 "diffusion_models", unet_name
             )
             if checkpoint_looks_like_comfy_quant_w4a8(unet_path):
-                return load_unet_w4a8_weight_dtype(unet_name, weight_dtype)
+                return load_unet_w4a8_weight_dtype(
+                    unet_name, weight_dtype,
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
+                )
         return prev(self, unet_name, weight_dtype, **kwargs)
 
     unet_cls.load_unet = load_unet

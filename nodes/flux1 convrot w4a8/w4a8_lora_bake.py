@@ -158,7 +158,10 @@ def bake_w4a8_patches_on_patcher(patcher) -> dict:
         baked_keys.append(key)
 
     if baked_keys:
+        import weakref
         clear_w4a8_residuals(model, keep_keys=set(baked_keys))
+        # Remember which patcher produced the current residuals (weakref only).
+        model._hswq_w4a8_res_patcher_ref = weakref.ref(patcher)
 
     _COUNTERS["bakes"] += 1
     _COUNTERS["keys_baked"] += len(baked_keys)

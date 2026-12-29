@@ -258,6 +258,13 @@ def register_patched_safetensor_modelpatcher():
 
             self.patch_model(load_weights=False)
 
+            # HSWQ family LoRA pre-load hooks (registered on inner_model by the
+            # matching HSWQ family loader only; absent on all other models).
+            _hswq_pre_hooks = getattr(inner_model, "_hswq_distorch2_pre_load_hooks", None)
+            if _hswq_pre_hooks:
+                for _hook in list(_hswq_pre_hooks):
+                    _hook(self)
+
             mem_counter = 0
 
             is_clip_model = getattr(self, 'is_clip', False)
@@ -774,6 +781,10 @@ def calculate_safetensor_vvram_allocation(model_patcher, virtual_vram_str):
         getattr(model_patcher, "_hswq_stock_plain_int8", False)
         or getattr(model, "_hswq_stock_plain_int8", False)
     )
+    # HSWQ hybrid packs (flag set by the matching family loader on non-dynamic
+    # load only): size via state_dict bytes, the same definition _load_list uses
+    # for block sizes, so GPU/CPU quotas match real block bytes.
+    use_state_dict_bytes = bool(getattr(model, "_hswq_distorch2_quant_size", False))
     try:
         from comfy.quant_ops import QuantizedTensor as _QT
     except Exception:
@@ -788,12 +799,16 @@ def calculate_safetensor_vvram_allocation(model_patcher, virtual_vram_str):
             return n
         return t.numel() * t.element_size()
 
-    for name, module in model.named_modules():
-        if hasattr(module, "weight"):
-            if module.weight is not None:
-                total_memory += _tensor_bytes(module.weight)
-            if hasattr(module, "bias") and module.bias is not None:
-                total_memory += _tensor_bytes(module.bias)
+    if use_state_dict_bytes:
+        for t in model.state_dict().values():
+            total_memory += t.nbytes
+    else:
+        for name, module in model.named_modules():
+            if hasattr(module, "weight"):
+                if module.weight is not None:
+                    total_memory += _tensor_bytes(module.weight)
+                if hasattr(module, "bias") and module.bias is not None:
+                    total_memory += _tensor_bytes(module.bias)
 
     model_size_gb = total_memory / (1024**3)
     new_model_size_gb = max(0, model_size_gb - virtual_vram_gb)

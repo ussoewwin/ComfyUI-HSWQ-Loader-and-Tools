@@ -249,7 +249,7 @@ def _install_permanent_dynamic_load_guard() -> None:
     Dynamic.load = _guarded_load
 
 
-def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
+def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, disable_dynamic=False, **kwargs):
     """Load Z Image / ZIT UNet with ConvRot NVFP4 (TC if calibrated, else parity)."""
     _patch_load_model_weights_warnings()
     import folder_paths
@@ -302,13 +302,49 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
     )
     with zi_nvfp4_local_load_scope(use_tc=use_tc):
         with _int8_quant_conv_scope():
-            model = comfy.sd.load_diffusion_model(unet_path, model_options={})
+            model = comfy.sd.load_diffusion_model(
+                unet_path, model_options={}, disable_dynamic=bool(disable_dynamic)
+            )
     try:
         model._hswq_zi_nvfp4_pack = True
         if getattr(model, "model", None) is not None:
             model.model._hswq_zi_nvfp4_pack = True
     except Exception:
         pass
+
+    if disable_dynamic and getattr(model, "model", None) is not None:
+        model.model._hswq_distorch2_quant_size = True
+        # DisTorch2's new_partially_load bypasses ModelPatcher.load and ON_LOAD
+        # callbacks, so sync residuals right before block placement. If a
+        # different ModelPatcher now uses this shared inner model, clear stale
+        # residuals first and bake from this patcher's current patches.
+        import weakref
+        from .nvfp4_lora_bake import _clear_zi_stale_lora_residuals
+
+        def _hswq_distorch2_zi_pre_load(patcher):
+            inner_m = getattr(patcher, "model", None)
+            if inner_m is None:
+                return
+            owner_ref = getattr(inner_m, "_hswq_distorch2_lora_owner_ref", None)
+            owner = owner_ref() if owner_ref is not None else None
+            if owner is patcher:
+                return
+            _clear_zi_stale_lora_residuals(patcher, set())
+            inner_m._hswq_zi_nvfp4_baked_uuid = None
+            inner_m._hswq_zi_nvfp4_baked_keys = set()
+            run_zimage_nvfp4_lora_bake_on_patcher(
+                patcher,
+                device_to=getattr(patcher, "load_device", None),
+                reason="distorch2 pre_load",
+            )
+            inner_m._hswq_distorch2_lora_owner_ref = weakref.ref(patcher)
+
+        inner = model.model
+        hooks = list(getattr(inner, "_hswq_distorch2_pre_load_hooks", None) or [])
+        if not any(getattr(h, "_hswq_zi_distorch2_hook", False) for h in hooks):
+            _hswq_distorch2_zi_pre_load._hswq_zi_distorch2_hook = True
+            hooks.append(_hswq_distorch2_zi_pre_load)
+            inner._hswq_distorch2_pre_load_hooks = hooks
 
     # Family-scoped LoRA bake: bind only on this ModelPatcher instance (inherited
     # by model.clone() via ComfyUI callbacks copy), never wrapping global
@@ -321,9 +357,10 @@ def load_unet_nvfp4_weight_dtype(unet_name, weight_dtype, **kwargs):
             patcher, device_to=device_to, reason="instance ON_LOAD"
         )
 
-    model.add_callback_with_key(
-        CallbacksMP.ON_LOAD, "hswq_zi_nvfp4_local_bake", _zi_nvfp4_local_on_load
-    )
+    if not disable_dynamic:
+        model.add_callback_with_key(
+            CallbacksMP.ON_LOAD, "hswq_zi_nvfp4_local_bake", _zi_nvfp4_local_on_load
+        )
     summarize_int8_lora_capability(model)
     return (model,)
 
@@ -366,6 +403,7 @@ def install_zimage_nvfp4_unet_dispatch(node_class_mappings=None) -> bool:
         if weight_dtype == ZI_NVFP4_WEIGHT_DTYPE:
             return load_unet_nvfp4_weight_dtype(
                 unet_name, weight_dtype,
+                disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
             )
         import folder_paths
 
@@ -376,6 +414,7 @@ def install_zimage_nvfp4_unet_dispatch(node_class_mappings=None) -> bool:
             if checkpoint_looks_like_comfy_quant_nvfp4(unet_path):
                 return load_unet_nvfp4_weight_dtype(
                     unet_name, weight_dtype,
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
                 )
         # Never treat SDXL's "ConvRot NVFP4" string as ZI — different being.
         # int8_tensorwise / other: leave to INT8 dispatch / original (core ConvRot).

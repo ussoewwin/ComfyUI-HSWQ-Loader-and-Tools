@@ -175,6 +175,46 @@ def build_distorch2_unet_loader(base_cls):
                 kwargs["disable_dynamic"] = True
                 return super().override(*args, **kwargs)
 
+            is_hswq_hybrid = False
+            try:
+                import importlib
+                import folder_paths
+                wd = kwargs.get("weight_dtype", "default")
+                if wd in (
+                    "Z Image ConvRot NVFP4",
+                    "QwenImage ConvRot W4A8",
+                    "Flux1 ConvRot W4A8",
+                ):
+                    is_hswq_hybrid = True
+                elif wd == "default":
+                    unet_name = kwargs.get("unet_name", args[0] if args else None)
+                    if isinstance(unet_name, str):
+                        unet_path = folder_paths.get_full_path_or_raise(
+                            "diffusion_models", unet_name
+                        )
+                        from .zimage_convrot_nvfp4.nvfp4_conf import (
+                            checkpoint_looks_like_comfy_quant_nvfp4,
+                        )
+                        qwen_conf = importlib.import_module(
+                            ".qwen image convrot w4a8.qwen_w4a8_conf", __package__
+                        )
+                        if (
+                            checkpoint_looks_like_comfy_quant_nvfp4(unet_path)
+                            or qwen_conf.checkpoint_looks_like_comfy_quant_w4a8(unet_path)
+                        ):
+                            is_hswq_hybrid = True
+            except Exception as e:
+                logger.warning("[HSWQ DisTorch2] hybrid probe failed (%s); using legacy path", e)
+
+            if is_hswq_hybrid:
+                # Load once inside the family loader with its own load scope so
+                # tags and _distorch_v2_meta survive (clone() rebuilds via
+                # cached_patcher_init and loses both). hswq_bake OFF keeps
+                # DynamicVRAM; ON loads non-dynamic so DisTorch placement runs.
+                _hybrid_bake = bool(kwargs.pop("hswq_bake", True))
+                kwargs["disable_dynamic"] = _hybrid_bake
+                return super().override(*args, **kwargs)
+
             out = super().override(*args, **kwargs)
             try:
                 # UI toggle: hswq_bake ON = HSWQ path -> legacy patcher (DisTorch
