@@ -434,33 +434,36 @@ The feature is deliberately narrow and safe:
 
 <img src="png/torchcompile.png?v=2" alt="HSWQ Torch Compile" width="400">
 
-ComfyUI node that wraps a loaded **MODEL** with PyTorch `torch.compile` for HSWQ diffusion paths (SDXL ConvRot INT8, Z Image / ZIT Hybrid ConvRot NVFP4, and related USDU / Distorch workflows).
+ComfyUI node that wraps a loaded **MODEL** with PyTorch `torch.compile` for HSWQ diffusion paths (SDXL ConvRot INT8, Z Image / ZIT Hybrid ConvRot NVFP4, plain ConvRot INT8 such as MOSS-Image and Krea2, and related USDU / Distorch workflows).
 
-**Provenance:** This node was developed based on **[ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)** `TorchCompileModelAdvanced` (kijai), with original improvements and features added for HSWQ / USDU / Distorch / Windows inductor hardening. At runtime it calls ComfyUI core `comfy_api.torch_helpers.set_torch_compile_wrapper` and does **not** import the KJNodes package; that does **not** remove the copyright / GPL obligation to the KJNodes original.
+**Provenance:** This node was developed based on **[ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)** `TorchCompileModelAdvanced` (kijai), with original improvements and features added for HSWQ / USDU / Distorch / Windows inductor hardening. At runtime it calls ComfyUI core `comfy_api.torch_helpers` (`set_torch_compile_wrapper` for non-MOSS paths; a scoped `MOSSImage._forward` compile for MOSS `whole_model`) and does **not** import the KJNodes package; that does **not** remove the copyright / GPL obligation to the KJNodes original.
 
-Defaults are chosen for HSWQ + Ultimate SD Upscale: **inductor** + **`max-autotune-no-cudagraphs`**, `fullgraph` off, and Distorch weight-cast helpers marked eager so multi-tile USDU does not explode recompiles or hit CUDA-graph / `cudaMallocAsync` pool errors.
+Defaults are chosen for HSWQ + Ultimate SD Upscale: **inductor** + **`max-autotune-no-cudagraphs`**, `fullgraph=False`, `dynamic=False`, `compile_scope="per_block"`. Weight-cast and prefetch helpers are kept eager (untraced by dynamo) **only during the compiled model's `APPLY_MODEL` call** via a scoped wrapper that restores the exact original functions in `finally`, preventing first-run VBAR / safetensors file-slice loading code from being traced into the compiled graph without leaving permanent global patches or disabling DynamicVRAM.
 
-On Windows, other extensions (for example SeedVR2) may raise inductor `compile_threads` and force ProcessPool **spawn**. Spawn children can re-import ComfyUI `main.py` after `nodes.py` has inserted `comfy/` on `sys.path`, which shadows the `utils` package and crashes with `ModuleNotFoundError: No module named 'utils.install_util'`. This node forces **serial** inductor compile (`compile_threads=1`, `worker_start_method=subprocess`) and shuts down any already-warmed spawn compile pools before applying the wrapper.
+On Windows, other extensions (for example SeedVR2) may raise inductor `compile_threads` and force ProcessPool **spawn**. Spawn children can re-import ComfyUI `main.py` after `nodes.py` has inserted `comfy/` on `sys.path`, which shadows the `utils` package and crashes with `ModuleNotFoundError: No module named 'utils.install_util'`. This node sets `TORCH_CUSTOM_PYTHONPATH` so inductor compile workers resolve `utils` from the ComfyUI root (with `comfy/` removed from their Python path); it does **not** change inductor `compile_threads` or `worker_start_method`.
 
 #### Features
 
-- **MODEL → MODEL**: Clones the input model and applies `torch.compile` via ComfyUI’s compile wrapper
-- **Safe HSWQ defaults**: `backend=inductor`, `mode=max-autotune-no-cudagraphs`, `fullgraph=False`, `dynamic=false`
-- **Block-only compile**: When enabled, compiles known transformer / block containers (`layers`, `double_blocks`, `single_blocks`, `transformer_blocks`, `blocks`, …) as `diffusion_model.<name>.<i>`; falls back to the whole `diffusion_model` if none are found
-- **Distorch / dynamic VRAM**: Optional patch marks `comfy.ops` cast helpers (and `comfy_aimdo` raw-ptr helper when present) as eager graph breaks
-- **Static parameter shapes**: Optional `force_parameter_static_shapes` to reduce symbolic `torch.Size` errors under nested inductor tracing of cast paths
-- **Inductor hardening for ComfyUI**: Forces `compile_threads=1` and `worker_start_method=subprocess`; clears spawn ProcessPools left by other nodes
-- **Optional `disable_dynamic_vram`**: Clones with `disable_dynamic=True` when the ComfyUI build supports it
+- **MODEL -> MODEL**: Clones the input model and applies `torch.compile` via ComfyUI core's `set_torch_compile_wrapper` (non-MOSS paths) or via a scoped `MOSSImage._forward` compile on this model instance (MOSS-Image `whole_model`).
+- **Safe HSWQ defaults**: `backend=inductor`, `mode=max-autotune-no-cudagraphs`, `fullgraph=False`, `dynamic=False`, `compile_scope="per_block"`, `disable_dynamic_vram=False` (DynamicVRAM stays enabled by default).
+- **`compile_scope` (`per_block` / `whole_model`)**: `per_block` compiles known transformer / block containers (`layers`, `double_blocks`, `single_blocks`, `transformer_blocks`, `blocks`, ...) as `diffusion_model.<name>.<i>` and falls back to the whole `diffusion_model` only when none are found. `whole_model` compiles the model as one graph (see the MOSS-Image exception below).
+- **MOSS-Image `whole_model` compiles `MOSSImage._forward` only**: On `MOSSImage` models with `compile_scope="whole_model"`, only the model's bound `_forward` body is compiled and set on that instance during the call. `MOSSImage.forward` and its `DIFFUSION_MODEL` wrapper chain (EasyCache, etc.) stay eager, avoiding wrapper `Tensor.item()` Graph breaks while EasyCache itself continues to work normally.
+- **Scoped eager weight-cast / prefetch helpers**: During this model's `APPLY_MODEL` execution only, `comfy.ops.cast_modules_with_vbar` and `resolve_cast_module_with_vbar`, `comfy.model_management.cast_to_gathered`, `comfy.memory_management.read_tensor_file_slice_into`, and `comfy.model_prefetch` (`make_prefetch_queue`, `prefetch_queue_pop`, `malloc_graph_begin`, `malloc_graph_end`) run via cached `torch._dynamo.disable(...)` wrappers and are restored to the exact original function objects in `finally`. This keeps file-slice reads and shared-buffer view writes out of AOTAutograd on the first DynamicVRAM pass, avoiding `recompile_limit (64)` and `aot_autograd() does not yet handle input mutations on views with different dtypes` errors. `patch_distorch_weight_cast` remains in the widget list for saved-workflow compatibility only and changes nothing.
+- **aimdo allocation graph kept off during compiled calls**: Sets `args.disable_comfy_compiler = True` only for the duration of the compiled model call (`_apply_malloc_graph_off_wrapper`) and restores it afterwards, preventing native aborts when inductor allocates inside ComfyUI's allocation graph.
+- **Static parameter shapes**: `force_parameter_static_shapes` (default `True`) sets `torch._dynamo.config.force_parameter_static_shapes` to reduce symbolic `torch.Size` errors under nested inductor tracing of cast paths.
+- **Inductor hardening for ComfyUI**: Configures `TORCH_CUSTOM_PYTHONPATH` so compile workers resolve `utils` from the ComfyUI root instead of `comfy/utils.py`. Inductor thread count and worker start method are left untouched.
+- **Optional `disable_dynamic_vram`** (optional input, default `False`): When set to `True`, clones with `disable_dynamic=True` when the ComfyUI build supports it. Leave it `False` to keep DynamicVRAM.
 
 #### Usage Notes
 
-- **Inputs**: `model` (MODEL), `backend`, `fullgraph`, `mode`, `dynamic`, `compile_transformer_blocks_only`, `dynamo_cache_size_limit`, `force_parameter_static_shapes`, `patch_distorch_weight_cast`, `debug_compile_keys`; optional `disable_dynamic_vram`
+- **Inputs**: `model` (MODEL), `backend`, `fullgraph`, `mode`, `dynamic`, `dynamo_cache_size_limit`, `force_parameter_static_shapes`, `patch_distorch_weight_cast` (no-op compatibility widget), `debug_compile_keys`, `compile_scope` (`per_block` or `whole_model`); optional `disable_dynamic_vram`
 - **Outputs**: MODEL (compiled clone)
 - **Category**: `HSWQ/torchcompile`
-- **Placement**: After **HSWQ Checkpoint Loader** or **HSWQ UNet Loader** (and any LoRA), before the sampler / **HSWQ Ultimate SD Upscale**
+- **Placement**: After **HSWQ Checkpoint Loader** or **HSWQ UNet Loader** (and any LoRA; cache / attention patch nodes such as EasyCache or PatchSageAttentionDM can sit upstream of this node), before the sampler / **HSWQ Ultimate SD Upscale**
 - **Avoid `cudagraphs` with multi-tile USDU**: Prefer inductor; CUDA graphs often fail on tiled / pool allocation paths
+- **Verified on production ComfyUI (MOSS-Image plain ConvRot INT8 + DynamicVRAM)**: Tested via ComfyUI MCP on `Moody-Vivid-Mix-V3` ConvRot INT8 with LoRA, EasyCache and `whole_model` compilation on a freshly rebooted process's first job (the exact condition that previously failed with `AssertionError: aot_autograd() does not yet handle input mutations on views with different dtypes` and returned a fallback noise latent): 30/30 steps completed (`Prompt executed in 141.71 seconds`), zero Graph breaks, zero recompile-limit warnings, and EasyCache skipped 16/30 steps normally. Non-compiled models run immediately afterwards are unaffected, and `compile_scope="per_block"` also passed.
 - **KJNodes**: Base of the torch.compile UI / wrapper design (GPL-3.0). Installing KJNodes is **not** required to run this node; attribution and GPL obligations still apply
-- **Details**: See `md/HSWQ_TORCH_COMPILE_AND_ZI_INT8_PEEL_GUIDE.md`
+- **Details**: See `md/HSWQ_TORCH_COMPILE_AND_ZI_INT8_PEEL_GUIDE.md` (guide file for earlier versions of this node; see this section and `nodes/hswq_torch_compile.py` for current behaviour)
 
 ### HSWQ Moss-Image Prompt Enhancer
 
