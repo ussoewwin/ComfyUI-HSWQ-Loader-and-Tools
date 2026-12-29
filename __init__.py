@@ -888,5 +888,11 @@ NODE_DISPLAY_NAME_MAPPINGS["HSWQFP8E4M3UNetLoader"] = "HSWQ UNet Loader"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQUNetLoaderDisTorch2"] = "HSWQ UNet Loader (DisTorch2)"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQMossImagePromptEnhancer"] = "HSWQ Moss-Image Prompt Enhancer"
 WEB_DIRECTORY = "js"
+try:
+    from .patches.upscale_pth_compat import install_upscale_pth_compat
+
+    install_upscale_pth_compat()
+except Exception as e:
+    logger.exception("[HSWQ UpscaleCompat] install_upscale_pth_compat failed: %s", e)
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 logger.info("=" * (80 + len(" ComfyUI-nunchaku Initialization ")))
