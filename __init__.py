@@ -900,5 +900,11 @@ try:
     install_upscale_pth_compat()
 except Exception as e:
     logger.exception("[HSWQ UpscaleCompat] install_upscale_pth_compat failed: %s", e)
+try:
+    from .patches.zimage_nunchaku_offload_support import install_zimage_svdq_cpu_offload_support
+
+    install_zimage_svdq_cpu_offload_support()
+except Exception:
+    logger.exception("[HSWQ NunchakuOffloadSupport] install_zimage_svdq_cpu_offload_support failed")
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 logger.info("=" * (80 + len(" ComfyUI-nunchaku Initialization ")))
