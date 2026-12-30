@@ -889,6 +889,12 @@ NODE_DISPLAY_NAME_MAPPINGS["HSWQUNetLoaderDisTorch2"] = "HSWQ UNet Loader (DisTo
 NODE_DISPLAY_NAME_MAPPINGS["HSWQMossImagePromptEnhancer"] = "HSWQ Moss-Image Prompt Enhancer"
 WEB_DIRECTORY = "js"
 try:
+    from .patches.model_patcher_backup_key_guard import install_model_patcher_backup_key_guard
+
+    install_model_patcher_backup_key_guard()
+except Exception:
+    logger.exception("[HSWQ BackupKeyGuard] install_model_patcher_backup_key_guard failed")
+try:
     from .patches.upscale_pth_compat import install_upscale_pth_compat
 
     install_upscale_pth_compat()
