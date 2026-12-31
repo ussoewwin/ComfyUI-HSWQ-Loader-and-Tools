@@ -14,7 +14,7 @@ import logging
 import os
 from pathlib import Path
 
-__version__ = "3.8.6"
+__version__ = "3.8.7"
 
 import torch
 from packaging.version import InvalidVersion, Version
