@@ -3646,13 +3646,13 @@ def _load_sdxl_conv2d_ops():
 
 def _reload_sdxl_int8_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
     """cached_patcher_init factory for SDXL MODEL: returns a ModelPatcher."""
-    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device)
+    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic)
     return out[0]
 
 
 def _reload_sdxl_int8_clip_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
     """cached_patcher_init factory for SDXL CLIP: returns clip.patcher (a ModelPatcher)."""
-    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device)
+    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic)
     return out[1].patcher
 
 
@@ -3841,7 +3841,7 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable
     return (model,)
 
 
-def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None):
+def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
     import sys
     import torch
     import folder_paths
@@ -3990,7 +3990,7 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None)
                 model_options=model_options,
                 te_model_options=te_model_options,
                 metadata=metadata,
-                disable_dynamic=False,
+                disable_dynamic=bool(disable_dynamic),
             )
             if not out or out[0] is None:
                 raise RuntimeError(
