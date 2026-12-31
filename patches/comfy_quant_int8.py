@@ -3603,29 +3603,8 @@ def apply_comfy_quant_int8_patches() -> bool:
 KREA2_MODEL_FLAG = "_hswq_is_krea2"
 
 
-_SDXL_FAST_MOD = None
 _SDXL_CLIP_QUANT_MOD = None
 _SDXL_CONV2D_OPS_MOD = None
-
-
-def _load_sdxl_convrot_fast():
-    """Load the SDXL-only fast-path file by path WITHOUT registering it in
-    sys.modules, so no other model family ever sees it as an import.
-    Called only from the SDXL-guarded branches below."""
-    global _SDXL_FAST_MOD
-    if _SDXL_FAST_MOD is None:
-        import importlib.util
-        import os as _os
-
-        repo = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        path = _os.path.join(repo, "nodes", "sdxl_convrot_int8", "sdxl_convrot_fast.py")
-        spec = importlib.util.spec_from_file_location(
-            "_hswq_sdxl_convrot_fast_private", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.set_helpers_loader(_load_native_convert_int8_helpers)
-        _SDXL_FAST_MOD = mod
-    return _SDXL_FAST_MOD
 
 
 def _load_sdxl_clip_quant():
@@ -3675,22 +3654,6 @@ def _reload_sdxl_int8_clip_patcher(ckpt_name, weight_dtype, device=None, disable
     """cached_patcher_init factory for SDXL CLIP: returns clip.patcher (a ModelPatcher)."""
     out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device)
     return out[1].patcher
-
-
-def _model_is_sdxl_unet(model) -> bool:
-    """True only for the SDXL UNet (UNetModel from openaimodel with ADM).
-
-    Used to gate SDXL-only code paths; no side effects.
-    """
-    inner = getattr(model, "model", None)
-    dm = getattr(inner, "diffusion_model", None)
-    if dm is None:
-        return False
-    if type(dm).__name__ != "UNetModel":
-        return False
-    if "openaimodel" not in type(dm).__module__.lower():
-        return False
-    return getattr(dm, "adm_in_channels", None) is not None
 
 
 def model_is_krea2(model) -> bool:
@@ -3813,7 +3776,7 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable
     import folder_paths
     import comfy.sd
 
-    # INT8 Conv2d patches: SDXL/ZI UNet (architecture), even if Linear has ConvRot.
+    # INT8 Conv2d patches: UNet architecture (input/middle/output blocks), even if Linear has ConvRot.
     # Krea2/DiT ConvRot: stock-equivalent load — Conv2d inject inflates VRAM vs stock.
     unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
     is_convrot = checkpoint_looks_like_comfy_quant_convrot(unet_path)
@@ -3845,12 +3808,12 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable
         reset_int8_lora_log_counters()
         if is_convrot and needs_conv2d:
             logging.info(
-                "[HSWQ INT8] SDXL/ZI + ConvRot FULL — MixedPrecision + INT8 Conv2d "
+                "[HSWQ INT8] ConvRot UNet with Conv2d — MixedPrecision + INT8 Conv2d "
                 "(Linear: kitchen online; Conv2d: HSWQ online act rotate): %s",
                 unet_name,
             )
             print(
-                f"[HSWQ INT8] SDXL/ZI ConvRot FULL (Linear+Conv2d) load: {unet_name}",
+                f"[HSWQ INT8] ConvRot UNet with Conv2d (Linear+Conv2d) load: {unet_name}",
                 flush=True,
             )
         else:
@@ -3861,23 +3824,6 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable
         with _int8_quant_conv_scope():
             model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
         summarize_int8_lora_capability(model)
-        # SDXL-only fast path: dedicated module + dedicated guard.
-        # This branch also serves Z Image (UNet-style checkpoints), so the SDXL
-        # check runs BEFORE the import: non-SDXL never imports the module.
-        if is_convrot and needs_conv2d and _model_is_sdxl_unet(model):
-            # Graph-first (measured: bit-equal replay 1.23-1.40x at 1024); the
-            # pooled-rotate eager path only arms when the graph arm fails.
-            try:
-                if not _load_sdxl_convrot_fast()._arm_sdxl_cudagraph(model):
-                    logger.warning(
-                        "[HSWQ INT8][SDXL graph] arm failed (unet branch); fallback to pooled-rotate eager path"
-                    )
-                    _load_sdxl_convrot_fast().arm_sdxl_convrot_fast(model)
-            except Exception as e:
-                logger.warning(
-                    "[HSWQ INT8][SDXL graph] arm exception (%s); fallback to pooled-rotate eager path", e
-                )
-                _load_sdxl_convrot_fast().arm_sdxl_convrot_fast(model)
     else:
         model_options = {}
         if weight_dtype == "fp8_e4m3fn":
