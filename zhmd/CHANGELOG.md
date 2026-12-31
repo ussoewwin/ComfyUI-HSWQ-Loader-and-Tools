@@ -10,7 +10,7 @@
 ## Version 3.8.8
 
 - **移除**：**删除残留的 SDXL fast-path 模块** —— 删除 `nodes/sdxl_convrot_int8/sdxl_convrot_fast.py`（573 行）及其在 `patches/comfy_quant_int8.py` 中的调用点（`_SDXL_FAST_MOD`、`_load_sdxl_convrot_fast()`、`_model_is_sdxl_unet()`，以及 `load_unet_hswq_weight_dtype` 中旧的仅 SDXL 模型路径 fast-path 分支）。SDXL ConvRot INT8 路径直接走专用的 UNet / checkpoint 加载函数，不再经过该已废弃的 fast-path 包装。
-- **修复**：**SDXL `ModelPatcher` clone 工厂正确传递 `disable_dynamic`** —— `_reload_sdxl_int8_patcher` 和 `_reload_sdxl_int8_clip_patcher`（经 `cached_patcher_init` 注册）此前会丢弃 `ModelPatcher.clone()` 传入的 `disable_dynamic` 参数，总是以 `disable_dynamic=False` 调用 `load_checkpoint_sdxl_hswq_weight_dtype(...)` 重新加载。现在两个工厂都会把 `disable_dynamic` 传入 `load_checkpoint_sdxl_hswq_weight_dtype`（默认 `False`，并以 `bool(disable_dynamic)` 传给 `comfy.sd.load_checkpoint_guess_config`），因此对非动态 `ModelPatcher` clone（例如 `SetClipHooks` 或其他 `clone(disable_dynamic=True)` 调用方）重新加载时，会保持 `disable_dynamic=True`，而不是悄悄返回 `ModelPatcherDynamic`。普通加载（`disable_dynamic=False`）的默认行为不变。
+- **修复**：**SDXL `ModelPatcher` clone 工厂正确传递 `disable_dynamic`** —— `_reload_sdxl_int8_patcher` 和 `_reload_sdxl_int8_clip_patcher`（经 `cached_patcher_init` 注册）此前会丢弃 `ModelPatcher.clone()` 传入的 `disable_dynamic` 参数，总是以 `disable_dynamic=False` 调用 `load_checkpoint_sdxl_hswq_weight_dtype(...)` 重新加载。现在两个工厂都会把 `disable_dynamic` 传入 `load_checkpoint_sdxl_hswq_weight_dtype`（默认 `False`，并以 `bool(disable_dynamic)` 传给 `comfy.sd.load_state_dict_guess_config`），因此对非动态 `ModelPatcher` clone（例如 `SetClipHooks` 或其他 `clone(disable_dynamic=True)` 调用方）重新加载时，会保持 `disable_dynamic=True`，而不是悄悄返回 `ModelPatcherDynamic`。普通加载（`disable_dynamic=False`）的默认行为不变。
 - 查看 [发布说明 v3.8.8](v3.8.8.md)。
 
 ## Version 3.8.7
