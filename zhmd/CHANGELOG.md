@@ -7,6 +7,12 @@
   </tr>
 </table>
 
+## Version 3.8.8
+
+- **移除**：**删除残留的 SDXL fast-path 模块** —— 删除 `nodes/sdxl_convrot_int8/sdxl_convrot_fast.py`（573 行）及其在 `patches/comfy_quant_int8.py` 中的调用点（`_SDXL_FAST_MOD`、`_load_sdxl_convrot_fast()`、`_model_is_sdxl_unet()`，以及 `load_unet_hswq_weight_dtype` 中旧的仅 SDXL 模型路径 fast-path 分支）。SDXL ConvRot INT8 路径直接走专用的 UNet / checkpoint 加载函数，不再经过该已废弃的 fast-path 包装。
+- **修复**：**SDXL `ModelPatcher` clone 工厂正确传递 `disable_dynamic`** —— `_reload_sdxl_int8_patcher` 和 `_reload_sdxl_int8_clip_patcher`（经 `cached_patcher_init` 注册）此前会丢弃 `ModelPatcher.clone()` 传入的 `disable_dynamic` 参数，总是以 `disable_dynamic=False` 调用 `load_checkpoint_sdxl_hswq_weight_dtype(...)` 重新加载。现在两个工厂都会把 `disable_dynamic` 传入 `load_checkpoint_sdxl_hswq_weight_dtype`（默认 `False`，并以 `bool(disable_dynamic)` 传给 `comfy.sd.load_checkpoint_guess_config`），因此对非动态 `ModelPatcher` clone（例如 `SetClipHooks` 或其他 `clone(disable_dynamic=True)` 调用方）重新加载时，会保持 `disable_dynamic=True`，而不是悄悄返回 `ModelPatcherDynamic`。普通加载（`disable_dynamic=False`）的默认行为不变。
+- 查看 [发布说明 v3.8.8](v3.8.8.md)。
+
 ## Version 3.8.7
 
 - 修复：**`ModelPatcher` 备份恢复增加对陈旧 `torch.compile` `_orig_mod` 键的防护** —— 当 `torch.compile`（例如逐块编译包装器）把子模块替换为 `OptimizedModule` 的同时 `ModelPatcherDynamic`（或 `ModelPatcher`）登记了备份条目时，`self.backup` 中会记录类似 `diffusion_model.layers.0._orig_mod.feed_forward.w1.weight` 的路径。离开 `apply_model` 后包装器已被移除，原生 `restore_loaded_backups()` / `unpatch_model` 解析这些键时会抛出 `AttributeError`。新增 `patches/model_patcher_backup_key_guard.py`（由 `__init__.py` 安装），包装 `ModelPatcherDynamic.restore_loaded_backups` 和 `ModelPatcher.unpatch_model`（`unpatch_weights=True` 时）：在原生恢复逻辑执行前，只把包含 `_orig_mod` 且无法通过 `comfy.utils.resolve_attr` 解析的备份键作为候选，并且仅当去掉 `_orig_mod` 后的等价路径能在当前模型树上解析（指向完全相同的参数或缓冲区对象）时才迁移键名。键名迁移会输出日志（`[HSWQ BackupKeyGuard] normalized N stale _orig_mod backup keys before restore`）；torch.compile 包装器、补丁与 LoRA 逻辑均不受影响。生产日志实测单次正常归一化 264 个陈旧键，卸载无报错。
