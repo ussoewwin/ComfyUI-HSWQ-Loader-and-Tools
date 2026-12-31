@@ -66,10 +66,25 @@ def _collect_param_slots(module):
     return slots
 
 
+_WRAP_VERSION = 3
+
+
+def _unwrap_original_forward(fn):
+    seen = set()
+    cur = fn
+    while callable(cur) and id(cur) not in seen:
+        seen.add(id(cur))
+        nxt = getattr(cur, "_hswq_original_forward", None)
+        if not callable(nxt):
+            break
+        cur = nxt
+    return cur
+
+
 def _wrap_forward(cls):
-    if getattr(cls, _CLASS_FLAG, False):
+    if getattr(getattr(cls, "forward", None), "_hswq_zimage_offload_wrap_version", None) == _WRAP_VERSION:
         return
-    orig_forward = cls.forward
+    orig_forward = _unwrap_original_forward(getattr(cls, "forward", None))
 
     def forward_with_offload_guard(self, *args, **kwargs):
         import torch
@@ -111,6 +126,7 @@ def _wrap_forward(cls):
                     owner._buffers[attr_name] = orig_obj
 
     setattr(forward_with_offload_guard, "_hswq_zimage_offload_guard", True)
+    setattr(forward_with_offload_guard, "_hswq_zimage_offload_wrap_version", _WRAP_VERSION)
     setattr(forward_with_offload_guard, "_hswq_original_forward", orig_forward)
     cls.forward = forward_with_offload_guard
     setattr(cls, _CLASS_FLAG, True)
