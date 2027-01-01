@@ -7,6 +7,11 @@
   </tr>
 </table>
 
+## Version 3.8.9
+
+- **Changed**: Updated the ComfyUI Registry display name in `pyproject.toml` to `ComfyUI-HSWQ-ConvRot-INT8/Hybrid-ConvRot-W4A8/Hybrid-ConvRot-NVFP4-Loader-and-Tools` (marking W4A8/NVFP4 as Hybrid) and set the original package icon (`icon.png` / `tool.comfy.Icon`).
+- See [Release Notes v3.8.9](https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/releases/tag/v3.8.9) for details.
+
 ## Version 3.8.8
 
 - **Removed**: **leftover SDXL fast-path module deleted** - removed `nodes/sdxl_convrot_int8/sdxl_convrot_fast.py` (573 lines) and its call sites in `patches/comfy_quant_int8.py` (`_SDXL_FAST_MOD`, `_load_sdxl_convrot_fast()`, `_model_is_sdxl_unet()`, and the old SDXL model-only UNet fast-path branch in `load_unet_hswq_weight_dtype`). The SDXL ConvRot INT8 path uses the dedicated UNet / checkpoint load functions directly without that retired fast-path wrapper.
