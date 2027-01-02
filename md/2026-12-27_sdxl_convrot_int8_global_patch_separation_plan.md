@@ -500,7 +500,7 @@ Sources used for this status check: repository `git log` / `git diff` at HEAD `6
 - [x] Gate C measured PASS (25 seeds, 1024x1024, steps 25, cfg 7.0, dpmpp_2m/karras: mean final cosine 0.95151, bifurcated 0/25, wall 10.11 s FP16 vs 8.42 s INT8) + direct image visual check + Gate B core checks (`unet unexpected` 0, `[HSWQ None-guard]` 0, Linear/Conv2d load counts, TE forward without RuntimeError).
 - [ ] Gate A strict `is` identity measurement across SDXL load on a freshly started process (full Section 3 + 7.7 list, baseline right after import, MCP-only method).
 - [ ] Gate B remaining checks: CLIP-side `unexpected` `.comfy_quant` / `.weight_scale` = 0 (DEBUG log or Owner-permitted MCP inspection) and per-module `QuantizedTensor` / `_params.convrot == True` confirmation on sampled Linear + all 7 quantized Conv2d; formal acceptance of the missing `Using MixedPrecisionOps for text encoder` log line deviation.
-- [ ] Gate D remaining runs: Qwen Image W4A8 with explicit SDXL ordering pairs and `.config`-keyed LoRA load verification. SDXL ConvRot NVFP4 is retired and excluded; Z-Image hybrid ConvRot NVFP4 is TC-only by design, so the parity (`use_tc=False`) test is not required (Owner ruling 2027-01-02).
+- [x] Gate D remaining runs: Qwen Image W4A8 with explicit SDXL ordering pairs and `.config`-keyed LoRA load verification (completed 2027-01-02, Section 14). SDXL ConvRot NVFP4 is retired and excluded; Z-Image hybrid ConvRot NVFP4 is TC-only by design, so the parity (`use_tc=False`) test is not required (Owner ruling 2027-01-02).
 - [x] Remove SDXL-specific code from the UNet loader path (2026-12-31, Owner instructed): arm block, `_model_is_sdxl_unet`, `_load_sdxl_convrot_fast`, `_SDXL_FAST_MOD` and `nodes/sdxl_convrot_int8/sdxl_convrot_fast.py` removed; shared `elif is_int8` load logic and non-SDXL branches AST-identical. Static AST/diff checks and post-restart MCP runtime verification on PID 16948 (MOSS plain INT8 on UNet loader + SDXL INT8 on Checkpoint loader, both `success` with directly viewed normal images and 0 error/unexpected/unpin counts) PASSED.
 - [x] `cached_patcher_init` `disable_dynamic` propagation fixed (4-line pass-through in factories and loader) and verified via MCP on a cleanly restarted server (factory reload produces non-dynamic `ModelPatcher.load` `loaded completely` and `success`; normal loads keep DynamicVRAM `prepared for dynamic VRAM loading` and `success`).
 - [ ] Measure whether SDXL LoRA requires `LowVramPatch` / Dynamic bake wrappers (LoRA-enabled 25-seed gate); implement per-instance SDXL patcher only if measured necessary (Owner instruction required).
@@ -668,3 +668,39 @@ This addendum is a status summary as of 2027-01-02 through Gate C. It does not r
 ## 13. Gate D scope correction (2027-01-02, Owner ruling)
 
 Z-Image hybrid ConvRot NVFP4 is TC-only by design. The `use_tc=False` parity path is not assumed, so the Gate D parity test is withdrawn and is not a test target. Gate D remaining runs are Qwen hybrid ConvRot W4A8 with explicit SDXL ordering pairs and `.config`-keyed LoRA load verification only. This section supersedes the Z-Image NVFP4 parity entries in Sections 3 and 8.3 / 8.6.
+## 14. Gate D completion (2027-01-02)
+
+This addendum records the remaining Gate D items as measured in production ComfyUI through MCP. It supersedes the remaining Gate D entries in Sections 8.3 and 8.6.
+
+### 14.1 `.config`-keyed LoRA loader fix and verification
+
+- Fix: `patches/comfy_quant_int8.py` `load_lora_counted` now includes the core `.config` loop (`comfy/lora.py` L94-97: `patch_dict[key] = ("config", (lora[key],))`, `loaded_keys.add(key)`); `_KEY_VER` raised 6 -> 7. `load_lora_for_models_counted` adds `_config_patch_attached()` (checks `ConfigurableModule` through `get_model_object`) so applied `.config` keys count in `applied_unet` / `applied_clip` instead of `mapped_but_not_attached`. `_per_lora_bake_verdict` excludes `.config` keys from bakeable keys and returns `N/A_CONFIG_only` for config-only LoRAs. The same fix is applied to the duplicate implementation in `nodes/qwen image convrot w4a8/comfy_quant_w4a8.py`.
+- Live sync: both files copied to live `custom_nodes/ComfyUI-HSWQ-Loader-and-Tools`; content matches the repository (CRLF preserved); ComfyUI restarted (PID 9852).
+- Test LoRA: HF `comfyanonymous/minimax_h3_experiments` `loras/minimax_h3_fast_sol_kitchen_attention_test_lora.safetensors`, 8,541 bytes, SHA-256 `35b8b5551f8123514597a9b8e4ae8f518e5dcc5d7a472457f7d0d274cd51210b`, 52 `.config` keys (blocks 0-49 and token_refiner blocks 0-1).
+- Armed wrapper identity: after loading Qwen W4A8, `get_system_stats action:"identity"` snapshot showed `comfy.lora.load_lora` = `load_lora_counted` (`comfy_quant_int8.py` L2088) and `comfy.sd.load_lora_for_models` = `load_lora_for_models_counted` (L2163).
+- Runtime test: new PID 9852, after Qwen W4A8 load armed the shared apply; `HSWQFP8E4M3UNetLoader` `Moody-Krea2-Mix-CollectorEdition_hswq_r128_1on_b5s5_convrot_int8.safetensors` (`weight_dtype:"int8_tensorwise"`) -> `LoraLoaderModelOnly` (strength_model 1.0) -> `MCPProbeModelInspect`; prompt `85ef7f69-2e74-443a-8dfe-2b613bad3520` success. Measured: `lora key not loaded` 0; `NOT LOADED` 24 (blocks 28-49 and token_refiner 0-1, same as core); Status `applied_keys=28 (unet=28 clip=0) | skipped_keys=24 | strength_model=1.0 | strength_clip=0 | APPLIED`; `file_keys=52 mapped=52 not_mapped=0 mapped_not_attached=24`. Before the fix the armed wrapper reported `lora key not loaded` 52, `applied_keys=0`, `skipped_keys=52`, `SKIPPED`.
+- Result: PASS (core behavior restored for `.config` keys; Status counting corrected).
+
+### 14.2 Qwen W4A8 explicit SDXL ordering pairs
+
+- Protocol: SDXL ConvRot INT8 baseline: `HSWQCheckpointLoader` `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors`, `weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`, VAE `sdxl_vae.safetensors`, 1024x1024, steps 20, cfg 5.0, euler/simple, seed 42, prompt `masterpiece, best quality, 1girl, solo, standing, simple background`, negative empty. Qwen W4A8 run: `HSWQFP8E4M3UNetLoader` `qwen-image-editablitrated-v1.6_hswq_1off_r600_hybrid_convrot_w4a8.safetensors` `weight_dtype:"QwenImage ConvRot W4A8"`, `CLIPLoader` `Qwen2.5-VL-7B-Instruct-abliterated_converted_hswq_convrot_int8.safetensors` type `qwen_image`, `VAELoader` `qwen_image_vae.safetensors`, `EmptySD3LatentImage` 1024x1024, `ModelSamplingAuraFlow` shift 3.1, `KSampler` 10 steps, cfg 2.5, euler/simple, seed 42, same prompt/negative.
+- Sequence A (fresh process; SDXL -> Qwen W4A8 -> SDXL): SDXL before prompt `baa7c542-2d91-4e6f-8e24-8e7d52c32fcd` success, `gate_d_seqA_sdxl_before_00001_.png`, IDAT SHA-256 `b9206b96006127fcbf8d66f0e94c6e78efb040d1da65bdccae4112e134e21ade`; Qwen W4A8 prompt `41cc2c9d-b2ec-4055-adf8-0b35a96a5865` success, `gate_d_seqA_qwen_00001_.png`, IDAT SHA-256 `c7f2e5ef892ead47315c751a76c06cf24535a4534757ad171a0959b656931390`; SDXL after prompt `58e4efcb-5271-4b4a-ac5c-53b0ab821cd8` success, `gate_d_seqA_sdxl_after_00001_.png`. Result: `max_diff=0`, `mean_diff=0`, IDAT same as baseline.
+- Sequence B (fresh process; Qwen W4A8 -> SDXL): Qwen W4A8 prompt `124c9000-d558-4c16-b504-fa0285c54710` success, `gate_d_seqB_qwen_00001_.png` (IDAT same as sequence A Qwen); SDXL prompt `8c4980d7-2f31-4453-a9f3-620234eb4f5a` success, `gate_d_seqB_sdxl_00001_.png`. Result: `max_diff=0`, `mean_diff=0`, IDAT same as baseline.
+- Images were retrieved directly with `get_image`; SDXL outputs are pixel-identical to the baseline.
+- Result: PASS.
+
+### 14.3 Z-Image hybrid ConvRot NVFP4 TC two-order pairs
+
+- Protocol: Z-Image hybrid: `HSWQFP8E4M3UNetLoader` `moodyProMix_collectorsEdition_hswq_r128_nv99_tcon_hybrid_convrot_nvfp4.safetensors`, `weight_dtype:"Z Image ConvRot NVFP4"`, `CLIPLoader` `qwen3_4b_abliterated_hswq_convrot_int8.safetensors` type `lumina2`, `VAELoader` `Ultra-flux1.vae.safetensors`, 1024x1024 `EmptySD3LatentImage`, `ModelSamplingAuraFlow` shift 3.1, `KSampler` 12 steps, cfg 2.4, euler/simple, seed 42, same prompt/negative. SDXL baseline as in 14.2.
+- Sequence C (fresh process; SDXL -> Z-Image hybrid -> SDXL): SDXL before prompt `2c2bf571-815b-4164-a2ed-0b4754b8467a` success, `gate_d_seqC_sdxl_before_00001_.png`, IDAT `b9206b96006127fcbf8d66f0e94c6e78efb040d1da65bdccae4112e134e21ade`; Z-Image prompt `5a068560-bc42-4ce8-a489-97387815b2fb` success, `gate_d_seqC_zi_00001_.png`, IDAT SHA-256 `c999c51355a4ca273cd94f00eb96b69717f88ca12db35c7e071fe4cf16ae09e9`; SDXL after prompt `09d27de4-8bde-4cbc-a0a6-9f47c44f96ad` success, `gate_d_seqC_sdxl_after_00001_.png`. Result: `max_diff=0`, `mean_diff=0`, IDAT same as baseline.
+- Sequence D (fresh process; Z-Image hybrid -> SDXL): Z-Image prompt `c712aa2f-71d1-45ab-924f-6394dcf8e1a6` success, `gate_d_seqD_zi_00001_.png` (IDAT same as sequence C Z-Image); SDXL prompt `ff1adc52-a96f-4226-b1b7-02046946fb0b` success, `gate_d_seqD_sdxl_00001_.png`. Result: `max_diff=0`, `mean_diff=0`, IDAT same as baseline.
+- Images were retrieved directly with `get_image`; SDXL outputs are pixel-identical to the baseline.
+- Result: PASS.
+
+### 14.4 Gate D checklist status
+
+- [x] `.config`-keyed LoRA load verification and loader fix (14.1).
+- [x] Qwen Image W4A8 explicit SDXL ordering pairs (14.2).
+- [x] Z-Image hybrid ConvRot NVFP4 TC standalone two-order pairs (14.3).
+- SDXL ConvRot NVFP4: obsolete, excluded. Z-Image NVFP4 parity (`use_tc=False`): TC-only design, excluded.
+- Gate D: COMPLETE (all Gate D test items). Items outside Gate D remain as recorded in Sections 8.3, 8.6, 12.3, and 13.
