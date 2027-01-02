@@ -662,7 +662,7 @@ This addendum is a status summary as of 2027-01-02 through Gate C. It does not r
 - [x] Gate B measurements: CLIP DEBUG unexpected quant keys = 0, unet unexpected/missing = 0, per-module QuantizedTensor/convrot = True (583/583 Linear, 7/7 Conv2d), conditioning finite/non-empty, normal images (Section 10).
 - [ ] Gate B formal Owner acceptance of the two missing log lines (`Using MixedPrecisionOps for text encoder`, `Using mixed precision operations`) (10.4).
 - [x] Gate C LoRA-free 25-seed trajectory gate re-run on the current code with SDPA: PASS (mean final cosine 0.9504542, bifurcated 0/25); visual check and wall time recorded (11.1).
-- [ ] Gate C LoRA-enabled 25-seed trajectory gate: FAIL (mean final cosine 0.9490918 < 0.95; bifurcated 0/25). Definition in 11.2, result in 11.3; not resolved.
+- [x] Gate C LoRA-enabled 25-seed trajectory gate: FAIL (mean final cosine 0.9490918 < 0.95; bifurcated 0/25). Definition in 11.2, result in 11.3; closed as accepted by Owner ruling 2027-01-02 (HSWQ quantized model accuracy, not a loader defect; Section 15).
 - Gate D remaining pairs, SDXL LoRA dependency decision / possible per-instance patcher, shared wrapper cleanup, and the final cross-check report remain open (Sections 3, 8.3, 8.6).
 
 ## 13. Gate D scope correction (2027-01-02, Owner ruling)
@@ -704,3 +704,6 @@ This addendum records the remaining Gate D items as measured in production Comfy
 - [x] Z-Image hybrid ConvRot NVFP4 TC standalone two-order pairs (14.3).
 - SDXL ConvRot NVFP4: obsolete, excluded. Z-Image NVFP4 parity (`use_tc=False`): TC-only design, excluded.
 - Gate D: COMPLETE (all Gate D test items). Items outside Gate D remain as recorded in Sections 8.3, 8.6, 12.3, and 13.
+## 15. Gate C LoRA-enabled closure (2027-01-02, Owner ruling)
+
+Owner ruling: the Gate C LoRA-enabled 25-seed result (mean final cosine 0.9490918 < 0.95; bifurcated 0/25) is a quantization-model accuracy matter of the HSWQ quantized pack, not a loader-code defect. It is accepted and closed as clear for this plan. No loader-side change is requested for this Gate C result. The measured FAIL record remains in Section 11.3 without rewriting; only the checklist status in Section 12.3 is updated to closed. Other open items outside Gate C remain as recorded.
