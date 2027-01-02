@@ -3249,13 +3249,19 @@ def _load_sdxl_conv2d_ops():
 
 def _reload_sdxl_int8_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
     """cached_patcher_init factory for SDXL MODEL: returns a ModelPatcher."""
-    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic)
+    out = load_checkpoint_sdxl_hswq_weight_dtype(
+        ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic,
+        output_model=True, output_clip=False,
+    )
     return out[0]
 
 
 def _reload_sdxl_int8_clip_patcher(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
     """cached_patcher_init factory for SDXL CLIP: returns clip.patcher (a ModelPatcher)."""
-    out = load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic)
+    out = load_checkpoint_sdxl_hswq_weight_dtype(
+        ckpt_name, weight_dtype, device=device, disable_dynamic=disable_dynamic,
+        output_model=False, output_clip=True,
+    )
     return out[1].patcher
 
 
@@ -3444,7 +3450,7 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, disable
     return (model,)
 
 
-def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None, disable_dynamic=False):
+def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None, disable_dynamic=False, output_model=True, output_clip=True):
     import sys
     import torch
     import folder_paths
@@ -3470,6 +3476,8 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None,
         )
 
         model_options = {}
+        if device is not None:
+            model_options["load_device"] = torch.device(device)
         if is_int8:
             # SDXL ConvRot INT8 separation: stock MixedPrecisionOps Linear for UNet and
             # embedded CLIP, local 4D Conv2d via custom_operations only. No global
@@ -3582,42 +3590,65 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None,
                 "dtype": te_dtype,
                 "custom_operations": _load_sdxl_conv2d_ops().build_sdxl_clip_operations(te_dtype),
             }
+            if device is not None:
+                te_model_options["load_device"] = torch.device(device)
 
-            out = comfy.sd.load_state_dict_guess_config(
-                sd,
-                output_vae=False,
-                output_clip=True,
-                output_clipvision=False,
-                embedding_directory=folder_paths.get_folder_paths("embeddings"),
-                output_model=True,
-                model_options=model_options,
-                te_model_options=te_model_options,
-                metadata=metadata,
-                disable_dynamic=bool(disable_dynamic),
-            )
-            if not out or out[0] is None:
+            # Load through the base comfy.ops._load_quantized_module (peeled of later
+            # family wrappers) inside a local scope, restoring the exact same
+            # global object afterwards. Linear._load_from_state_dict resolves
+            # comfy.ops._load_quantized_module globally at call time, so scoping the
+            # global during this load protects both Linear and Conv2d loads without
+            # touching global state outside the scope.
+            sdxl_conv2d_ops_mod = _load_sdxl_conv2d_ops()
+            saved_lq_global = _comfy_ops._load_quantized_module
+            base_lq_global = sdxl_conv2d_ops_mod._stock_load_quantized_module()
+            try:
+                _comfy_ops._load_quantized_module = base_lq_global
+                out = comfy.sd.load_state_dict_guess_config(
+                    sd,
+                    output_vae=False,
+                    output_clip=bool(output_clip),
+                    output_clipvision=False,
+                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                    output_model=bool(output_model),
+                    model_options=model_options,
+                    te_model_options=te_model_options,
+                    metadata=metadata,
+                    disable_dynamic=bool(disable_dynamic),
+                )
+            finally:
+                _comfy_ops._load_quantized_module = saved_lq_global
+            if not out:
+                raise RuntimeError(
+                    f"[HSWQ INT8][SDXL] load_state_dict_guess_config returned nothing for {ckpt_name}"
+                )
+            model, clip = out[0], out[1]
+            if output_model and model is None:
                 raise RuntimeError(
                     f"[HSWQ INT8][SDXL] load_state_dict_guess_config returned no model for {ckpt_name}"
                 )
-            model, clip = out[0], out[1]
-            if clip is None or getattr(clip, "patcher", None) is None:
+            if output_clip and (clip is None or getattr(clip, "patcher", None) is None):
                 raise RuntimeError(
                     f"[HSWQ INT8][SDXL] load_state_dict_guess_config returned no CLIP for {ckpt_name}"
                 )
 
             # Keep cached_patcher_init factories returning ModelPatcher objects
             # (CLIP side returns clip.patcher, never the CLIP wrapper object).
-            model.cached_patcher_init = (
-                _reload_sdxl_int8_patcher,
-                (ckpt_name, weight_dtype, device),
-            )
-            clip.patcher.cached_patcher_init = (
-                _reload_sdxl_int8_clip_patcher,
-                (ckpt_name, weight_dtype, device),
-            )
+            if model is not None:
+                model.cached_patcher_init = (
+                    _reload_sdxl_int8_patcher,
+                    (ckpt_name, weight_dtype, device),
+                )
+            if clip is not None and getattr(clip, "patcher", None) is not None:
+                clip.patcher.cached_patcher_init = (
+                    _reload_sdxl_int8_clip_patcher,
+                    (ckpt_name, weight_dtype, device),
+                )
 
-            clip_quant.complete_clip_text_projection(clip)
-            summarize_int8_lora_capability(model)
+            if clip is not None:
+                clip_quant.complete_clip_text_projection(clip)
+            if model is not None:
+                summarize_int8_lora_capability(model)
             return (model, clip)
 
         if weight_dtype == "fp8_e4m3fn":
@@ -3634,6 +3665,7 @@ def load_checkpoint_sdxl_hswq_weight_dtype(ckpt_name, weight_dtype, device=None,
             output_clip=True,
             embedding_directory=folder_paths.get_folder_paths("embeddings"),
             model_options=model_options,
+            disable_dynamic=bool(disable_dynamic),
         )
         model, clip, _v = out[:3]
         return (model, clip)
@@ -3760,7 +3792,8 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
                 return _orig_load_checkpoint(self, ckpt_name, weight_dtype, device=device, **kwargs)
             if weight_dtype == "SDXL ConvRot INT8":
                 return load_checkpoint_sdxl_hswq_weight_dtype(
-                    ckpt_name, weight_dtype, device=device
+                    ckpt_name, weight_dtype, device=device,
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
                 )
             if weight_dtype == "SD1.5 ConvRot INT8":
                 # Route explicit SD1.5 selection to the isolated SD1.5 loader,
@@ -3771,7 +3804,8 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
             ckpt_path = folder_paths.get_full_path_or_raise("checkpoints", ckpt_name)
             if checkpoint_looks_like_comfy_quant_int8(ckpt_path):
                 return load_checkpoint_sdxl_hswq_weight_dtype(
-                    ckpt_name, weight_dtype, device=device
+                    ckpt_name, weight_dtype, device=device,
+                    disable_dynamic=bool(kwargs.get("disable_dynamic", False)),
                 )
             return _orig_load_checkpoint(self, ckpt_name, weight_dtype, device=device, **kwargs)
 

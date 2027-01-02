@@ -671,7 +671,7 @@ try:
                     if weight_dtype in ("SDXL ConvRot INT8", "int8_tensorwise") or _checkpoint_looks_int8(ckpt_path):
                         from .patches.comfy_quant_int8 import load_checkpoint_sdxl_hswq_weight_dtype
                         return load_checkpoint_sdxl_hswq_weight_dtype(
-                            ckpt_name, weight_dtype, device=None,
+                            ckpt_name, weight_dtype, device=device,
                         )
                     model_options = {}
                     if weight_dtype == "fp8_e4m3fn":

@@ -55,47 +55,76 @@ _SDXL_4D_LAYOUT_NAME = "SDXLConvRot4DInt8Layout"
 _HADAMARD_CACHE = {}
 
 
-def _stock_mixed_precision_ops():
-    """Return comfy.ops.mixed_precision_ops unwrapped from known HSWQ wrappers.
+_PREV_ATTRS = (
+    "_hswq_nvfp4_orig_mp",
+    "_hswq_orig_mixed_precision_ops",
+    "_hswq_w4a8_orig_mp",
+    "_hswq_qwen_w4a8_orig_mp",
+    "__wrapped__",
+)
 
-    Raises RuntimeError if a non-stock wrapper remains (never silently builds on
-    top of a monkey-patched global).
+
+def _resolve_base_comfy_ops_callable(fn, target_name: str):
+    """Resolve base comfy.ops function beneath later HSWQ family wrappers.
+
+    Breadth-first walk over known unwrap attributes and closure freevars, so
+    closure-only wrappers (e.g. zimage_fp8_torchcompile's mixed_precision_ops,
+    which has no unwrap attribute) and multi-family chains are peeled instead
+    of raising. Stops at the first comfy.ops-module function named ``target_name``
+    (the module-level baseline, including prestartup DiT-lock functions compiled
+    under comfy.ops globals).
     """
-    cur = _comfy_ops.mixed_precision_ops
+    import inspect
+
+    queue = [fn]
     seen = set()
-    for _ in range(16):
-        if cur is None or id(cur) in seen:
-            break
+    while queue and len(seen) < 512:
+        cur = queue.pop(0)
+        if cur is None or not callable(cur) or id(cur) in seen:
+            continue
         seen.add(id(cur))
         if (
-            getattr(cur, "__module__", "") == "comfy.ops"
-            and getattr(cur, "__name__", "") == "mixed_precision_ops"
-            and not getattr(cur, "_hswq_int8_ops_ver", None)
+            getattr(cur, "__name__", None) == target_name
+            and getattr(cur, "__module__", None) == "comfy.ops"
         ):
             return cur
-        nxt = (
-            getattr(cur, "_hswq_orig_mixed_precision_ops", None)
-            or getattr(cur, "_hswq_nvfp4_orig_mp", None)
-            or getattr(cur, "__wrapped__", None)
-        )
-        if not callable(nxt):
-            break
-        cur = nxt
+        for attr in _PREV_ATTRS:
+            nxt = getattr(cur, attr, None)
+            if inspect.isfunction(nxt) and id(nxt) not in seen:
+                queue.append(nxt)
+        closure = getattr(cur, "__closure__", None)
+        freevars = getattr(getattr(cur, "__code__", None), "co_freevars", ()) or ()
+        if closure:
+            for _n, cell in zip(freevars, closure):
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if inspect.isfunction(val) and id(val) not in seen:
+                    queue.append(val)
     raise RuntimeError(
-        "SDXL ConvRot INT8: could not resolve unwrapped stock comfy.ops.mixed_precision_ops "
-        f"(got {getattr(cur, '__name__', repr(cur))} module={getattr(cur, '__module__', None)}). "
-        "Refusing to build SDXL ops on top of a wrapped global."
+        f"SDXL ConvRot INT8: could not resolve base comfy.ops.{target_name} "
+        f"(started from {getattr(fn, '__name__', repr(fn))})"
     )
 
 
-def _stock_load_quantized_module():
-    """Return the current `_load_quantized_module` callable.
+def _stock_mixed_precision_ops():
+    """Return base comfy.ops.mixed_precision_ops, peeling HSWQ family wrappers.
 
-    Normal packs carry valid uint8 `.comfy_quant` JSON. Even if HSWQ's decode
-    wrapper is installed globally (closure-based, no `__wrapped__`), that wrapper
-    re-encodes valid uint8 JSON to equivalent uint8 JSON before delegating.
+    Never builds SDXL ops on top of a later family wrapper; raises RuntimeError
+    only if no base comfy.ops.mixed_precision_ops can be resolved.
     """
-    return _comfy_ops._load_quantized_module
+    return _resolve_base_comfy_ops_callable(_comfy_ops.mixed_precision_ops, "mixed_precision_ops")
+
+
+def _stock_load_quantized_module():
+    """Return base comfy.ops._load_quantized_module, peeling HSWQ family wrappers.
+
+    Normal packs carry valid uint8 `.comfy_quant` JSON. Calling the base loader
+    directly avoids family wrappers that rewrite params.convrot or attach custom
+    module flags after loading.
+    """
+    return _resolve_base_comfy_ops_callable(_comfy_ops._load_quantized_module, "_load_quantized_module")
 
 
 def _build_hadamard(size: int, device, dtype) -> torch.Tensor:
