@@ -594,3 +594,73 @@ This addendum records the Gate B measurement results. It does not rewrite any ea
 - `Using mixed precision operations` (`comfy/ops.py` L2027) is logged only inside `pick_operations()` when `model_config.quant_config` is set. The separated SDXL loader does not call `pick_operations`; it builds `unet_ops` locally from the resolved stock `mixed_precision_ops` (`build_sdxl_unet_operations`) and passes it via `model_options["custom_operations"]`. Hence the core log line is not executed; the loader logs `[SDXL INT8] Loading checkpoint on stock MixedPrecisionOps (...)` instead.
 - `Using MixedPrecisionOps for text encoder` (`comfy/sd1_clip.py` L115) is logged only in the `operations is None` branch. The loader passes `te_model_options["custom_operations"] = build_sdxl_clip_operations(te_dtype)`, built directly from stock `mixed_precision_ops(quant_config={"mixed_ops": True}, full_precision_mm=True)`, so `sd1_clip.py` takes the supplied-operations branch and emits no log line although the ops object is stock MixedPrecisionOps.
 - Both omissions are consequences of the intentional local / custom_operations separation design (avoiding global `comfy.ops.mixed_precision_ops` wrappers from other families); the substitute measurements in 10.2 show quantized weights, layouts and conditioning produced through the stock ops path.
+
+## 11. Gate C Addendum (2027-01-02): protocol-conformant LoRA-free re-run and LoRA-enabled protocol definition
+
+This addendum does not rewrite any earlier text. It records the Gate C LoRA-free re-run on the current code and defines the Gate C LoRA-enabled 25-seed trajectory protocol before its measurement.
+
+### 11.1 Gate C LoRA-free re-run (SDPA attention, 2027-01-02)
+
+- Instrument: comfyui-mcp fork probe_version 4 (`MCPProbeTrajectorySampler` node + `get_system_stats action:"identity" mode:"trajectory_compare"`), production ComfyUI PID 24952, MCP only.
+- Attention: the live ComfyUI launch arguments include `--use-sage-attention`, so the first run at the live default attention was SageAttention and was excluded as non-conformant (mean final cosine 0.93632). Both models were then patched with core `ModelAttentionBackend` (`attention:"pytorch attention"`, ComfyUI `attention_pytorch` = SDPA) for the protocol-conformant run.
+- Protocol: 25 canonical seeds `42,137,849,2024,7391,18429,53082,149206,382715,826401,1938502,4710928,8391642,15820493,36192847,71058294,128491703,285039184,491730285,762019483,938174026,1409285713,2683910547,3851729406,4195820371`; 1024x1024; steps 25; cfg 7.0; dpmpp_2m / karras; denoise 1.0; prompt `masterpiece, best quality, 1girl, solo, standing, simple background`; negative empty; FP16 `waiIllustriousSDXL_v170.safetensors` via `CheckpointLoaderSimple`; INT8 `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors` via `HSWQCheckpointLoader` (`weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`).
+- FP16: prompt `2782601f-8f8e-48bc-a9f4-5d6e79cd5cc0` -> success, Duration 298.57 s (node `seconds_total` 296.857 s, average 11.87 s/seed), output `hswq_gate_c_sdpa_fp16_00001_.png`.
+- INT8: prompt `d6357182-d078-4c16-adb1-fb9f6a6691c9` -> success, Duration 289.36 s (node `seconds_total` 287.626 s, average 11.51 s/seed), output `hswq_gate_c_sdpa_int8_00001_.png`.
+- `trajectory_compare` (seed_count 25): final_cosine min 0.8200173 / mean 0.9504542 / max 0.9962623; same_image_seeds 7; bifurcated_seeds 0; mean_x_cos 0.9856562; mean_x0_cos 0.9604431; pass_condition true (mean >= 0.95 and 0/25 bifurcated).
+- Visual: seed 42 images of both branches directly viewed (`get_image`): both normal illustrations, no black/noise (seed 42 final_cos 0.96044, verdict `drifted (different image)` matches the visible composition difference).
+- Note: the previous v3.8.4 record reported per-seed wall times 10.11 s (FP16) vs 8.42 s (INT8); this live production re-run measures 298.57 s vs 289.36 s total (INT8 about 3.1% faster). Both are recorded as measured values, not assumed.
+
+### 11.2 Gate C LoRA-enabled 25-seed trajectory gate: protocol definition (fixed before measurement)
+
+- Purpose: Gate C LoRA-enabled trajectory gate; also the Section 8.6 measurement "measure whether SDXL LoRA requires `LowVramPatch` / dynamic bake wrappers".
+- Models: reference FP16 `waiIllustriousSDXL_v170.safetensors` via `CheckpointLoaderSimple`; candidate INT8 `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors` via `HSWQCheckpointLoader` (`weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`).
+- LoRA: `Quality\add-detail-xl.safetensors` (size 228,452,344 bytes, SHA-256 `0d9bd1b873a7863e128b4672e3e245838858f71469a3cec58123c16c06f83bd7`), applied identically to BOTH branches with the core `LoraLoader` node: `strength_model = 1.0`, `strength_clip = 1.0`.
+- Graph order (same for both branches): checkpoint loader (MODEL, CLIP) -> `LoraLoader` -> its MODEL -> `ModelAttentionBackend` (`attention:"pytorch attention"`, SDPA) -> `MCPProbeTrajectorySampler`; its CLIP -> both `CLIPTextEncode` nodes (positive and negative prompt). Rendered image: sampler `image_seed=42` LATENT -> `VAEDecode` (`sdxl_vae.safetensors`) -> `SaveImage`.
+- Sampling protocol identical to 11.1: the same 25 canonical seeds, 1024x1024, steps 25, cfg 7.0, dpmpp_2m / karras, denoise 1.0, prompt `masterpiece, best quality, 1girl, solo, standing, simple background`, negative empty.
+- Capture slots: `gate_c_lora_fp16` (reference), `gate_c_lora_int8` (candidate); compare via `trajectory_compare` over all 25 common seeds.
+- Pass condition: mean final cosine >= 0.95 AND 0/25 bifurcated (same thresholds: same_image_cos 0.98, bifurc_drop 0.05).
+- Visual check: directly view both saved images (`hswq_gate_c_lora_fp16_00001_.png`, `hswq_gate_c_lora_int8_00001_.png`) via `get_image`.
+- Wall time: record history Duration and node `seconds_total` for both branches.
+
+### 11.3 Gate C LoRA-enabled result (measured 2027-01-02)
+
+- Run: production ComfyUI PID 24952, probe_version 4, MCP only; same 25 canonical seeds, 1024x1024, steps 25, cfg 7.0, dpmpp_2m / karras, denoise 1.0, SDPA attention (`ModelAttentionBackend` `"pytorch attention"`), prompt / negative as in 11.1.
+- FP16+LoRA: prompt `fbccd526-f9f0-48d5-9807-f5799679d408` -> success, Duration 300.07 s (node seconds_total 297.978 s, average 11.92 s/seed), output `hswq_gate_c_lora_fp16_00001_.png`.
+- INT8+LoRA: prompt `f52732b2-b0b7-45ce-97b1-686e5c33ff4f` -> success, Duration 291.81 s (node seconds_total 289.813 s, average 11.59 s/seed), output `hswq_gate_c_lora_int8_00001_.png`.
+- `trajectory_compare` (`gate_c_lora_fp16` vs `gate_c_lora_int8`, seed_count 25): final_cosine min 0.6666648 / mean 0.9490918 / max 0.9935581; same_image_seeds 10; bifurcated_seeds 0; mean_x_cos 0.9850076; mean_x0_cos 0.9574481; pass_condition false (mean 0.9490918 < 0.95 by 0.000908; bifurcated 0/25 satisfies the second condition).
+- Worst seed: seed 4710928 final_cos 0.6666648 (max_step_drop 0.04416 at step 16, not bifurcated). Seed 42 final_cos 0.9909801 (same-image).
+- Visual: seed 42 images of both branches directly viewed via `get_image`: both normal illustrations, visually near-identical (matches the same-image verdict for seed 42).
+- Result: the Gate C LoRA-enabled 25-seed trajectory gate is **FAIL** (mean final cosine below the 0.95 threshold); 0/25 bifurcated. The SDXL LoRA path itself ran successfully in both branches (success, normal images).
+- This records the 8.6 measurement request "measure whether SDXL LoRA requires LowVramPatch / Dynamic bake wrappers (LoRA-enabled 25-seed gate)": the gate measured FAIL as above; whether wrapper or per-instance patcher changes are required is not asserted here, and no implementation was made.
+
+## 12. Consolidated progress up to Gate C (2027-01-02)
+
+This addendum is a status summary as of 2027-01-02 through Gate C. It does not rewrite earlier text; where statuses differ, this section supersedes the matching earlier checklist entries.
+
+### 12.1 Gate status summary
+
+- Gate A: COMPLETE (measured 2027-01-02, Section 9). Strict `is` identity 26/26 unchanged (24 same + 2 unchanged_absent) after SDXL ConvRot INT8 and after non-SDXL SDXL FP16 (fresh process PID 36480). The prompt-worker-thread HSWQ ConvRot scope flags were measured directly with probe_version 2 `worker_state` on fresh PID 44632: `scope_active_attr_present: false`, `scope_active: null`, `should_inject_int8_conv: false` at fresh start, after SDXL ConvRot INT8, and after SDXL FP16 (same worker thread `thread_ident: 9392`, `Thread-32 (prompt_worker)`).
+- Gate B: MEASUREMENT COMPLETE; one Owner acceptance item remains (Section 10). Measured with probe_version 3 `log_capture` + `MCPProbeModelInspect` on PID 40452: `clip_unexpected: 1` (only non-quantized `clip_l.transformer.text_model.embeddings.position_ids`; zero `.comfy_quant` / `.weight_scale` keys), `unet_unexpected: 0`, `unet_missing: 0`, `clip_missing: 1` (`clip_l.logit_scale`); Linear total 743 / quantized 583 / convrot_true 583 / TensorWiseINT8Layout 583; Conv2d total 51 / quantized 7 / convrot_true 7 / SDXLConvRot4DInt8Layout 7; conditioning [1,77,2048] non_empty true is_finite true; full generation success with directly viewed normal images. The two Section 3 Gate B log lines (`Using MixedPrecisionOps for text encoder`, `Using mixed precision operations`) are not emitted by design (10.4); Owner acceptance is pending.
+- Gate C: LoRA-free 25-seed trajectory gate re-run PASS (SDPA attention); LoRA-enabled 25-seed trajectory gate FAIL (mean final cosine below 0.95). Recorded in Section 11.
+
+### 12.2 Gate C numbers (2027-01-02)
+
+| Test | mean final cosine | bifurcated | same-image | verdict |
+| --- | --- | --- | --- | --- |
+| Gate C LoRA-free (SDPA) | 0.9504542 (min 0.8200173, max 0.9962623; mean_x_cos 0.9856562, mean_x0_cos 0.9604431) | 0/25 | 7/25 | PASS |
+| Gate C LoRA-enabled (SDPA) | 0.9490918 (min 0.6666648, max 0.9935581; mean_x_cos 0.9850076, mean_x0_cos 0.9574481) | 0/25 | 10/25 | FAIL (0.95 - 0.0009082) |
+
+- Protocol: 25 canonical seeds, 1024x1024, steps 25, cfg 7.0, dpmpp_2m / karras, denoise 1.0, prompt `masterpiece, best quality, 1girl, solo, standing, simple background`, negative empty; FP16 `waiIllustriousSDXL_v170.safetensors` (`CheckpointLoaderSimple`) vs INT8 `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors` (`HSWQCheckpointLoader`, `weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`). LoRA-enabled run adds `LoraLoader` with `Quality\add-detail-xl.safetensors`, `strength_model: 1.0`, `strength_clip: 1.0` on both branches (11.2).
+- Wall time (live production ComfyUI, history Duration / node seconds_total): LoRA-free FP16 298.57 s / 296.857 s vs INT8 289.36 s / 287.626 s; LoRA-enabled FP16 300.07 s / 297.978 s vs INT8 291.81 s / 289.813 s.
+- Visual: LoRA-free seed 42 images (`hswq_gate_c_sdpa_fp16_00001_.png`, `hswq_gate_c_sdpa_int8_00001_.png`) and LoRA-enabled seed 42 images (`hswq_gate_c_lora_fp16_00001_.png`, `hswq_gate_c_lora_int8_00001_.png`) were directly viewed via `get_image`; both branches are normal illustrations, no black/noise; LoRA-enabled seed 42 is same-image (final_cos 0.9909801).
+- Attention note: live ComfyUI is launched with `--use-sage-attention`; the Gate C runs above use core `ModelAttentionBackend` (`attention:"pytorch attention"` = SDPA) to satisfy the protocol. An initial LoRA-free run at the live default SageAttention was excluded as non-conformant (mean final cosine 0.93632).
+- LoRA-enabled FAIL: the pre-defined criterion (mean final cosine >= 0.95 AND 0/25 bifurcated) is not met because 0.9490918 < 0.95 by 0.0009082 (bifurcated 0/25 is satisfied). Both branches ran successfully and the viewed images are normal. No wrapper or per-instance patcher implementation was made.
+
+### 12.3 Updated checklist through Gate C (supersedes earlier checklist entries where they differ)
+
+- [x] Gate A strict `is` identity measurement and prompt-worker-thread HSWQ ConvRot scope flag measurement (Section 9).
+- [x] Gate B measurements: CLIP DEBUG unexpected quant keys = 0, unet unexpected/missing = 0, per-module QuantizedTensor/convrot = True (583/583 Linear, 7/7 Conv2d), conditioning finite/non-empty, normal images (Section 10).
+- [ ] Gate B formal Owner acceptance of the two missing log lines (`Using MixedPrecisionOps for text encoder`, `Using mixed precision operations`) (10.4).
+- [x] Gate C LoRA-free 25-seed trajectory gate re-run on the current code with SDPA: PASS (mean final cosine 0.9504542, bifurcated 0/25); visual check and wall time recorded (11.1).
+- [ ] Gate C LoRA-enabled 25-seed trajectory gate: FAIL (mean final cosine 0.9490918 < 0.95; bifurcated 0/25). Definition in 11.2, result in 11.3; not resolved.
+- Gate D remaining pairs, SDXL LoRA dependency decision / possible per-instance patcher, shared wrapper cleanup, and the final cross-check report remain open (Sections 3, 8.3, 8.6).
