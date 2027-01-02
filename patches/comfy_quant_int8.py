@@ -716,52 +716,6 @@ def _should_inject_int8_conv(quant_config) -> bool:
     return bool(getattr(_int8_quant_conv_tls, "active", False))
 
 
-def _patch_checkpoint_loader_simple_int8_scope() -> bool:
-    """Stock CheckpointLoaderSimple path (v0.40+): comfy.sd.load_checkpoint_guess_config
-    never opens the INT8 conv scope, so an SDXL INT8 pack loads its conv weights as
-    raw int8 values cast to fp16 (v0.44 stock MixedPrecisionOps has no Conv2d class
-    and no ConvRot handling) - the model then produces inf/NaN (black images).
-
-    Wrap load_checkpoint_guess_config: when the checkpoint is an SDXL/SD1.5-style
-    INT8 pack (block keys present), open _int8_quant_conv_scope() around the load
-    so mixed_precision_ops injects the HSWQ quantized Conv2d. Every other path
-    (Krea2, DiT, MOSS) is untouched - detection is scope-wide and any other
-    checkpoint that lacks the SDXL/SD1.5 block keys bypasses the wrapper logic.
-    """
-    try:
-        import comfy.sd as sd_module
-        import comfy.utils as utils_module
-    except ImportError:
-        return False
-    original = getattr(sd_module, "load_checkpoint_guess_config", None)
-    if original is None or getattr(original, "_hswq_int8_conv_scope_patched", False):
-        return True
-
-    def load_checkpoint_guess_config_scope(*args, **kwargs):
-        open_scope = False
-        try:
-            ckpt_paths = args[0] if args else None
-            if isinstance(ckpt_paths, (str, os.PathLike)):
-                path = os.fspath(ckpt_paths)
-            elif isinstance(ckpt_paths, (list, tuple)) and ckpt_paths:
-                path = os.fspath(ckpt_paths[0])
-            else:
-                path = None
-            if path is not None:
-                from safetensors import safe_open
-                with safe_open(path, framework="pt", device="cpu") as f:
-                    keys = list(f.keys())
-                open_scope = _keys_need_hswq_int8_conv2d(keys)
-        except Exception:
-            open_scope = False
-        if not open_scope:
-            return original(*args, **kwargs)
-        with _int8_quant_conv_scope():
-            return original(*args, **kwargs)
-
-    load_checkpoint_guess_config_scope._hswq_int8_conv_scope_patched = True
-    sd_module.load_checkpoint_guess_config = load_checkpoint_guess_config_scope
-    return True
 
 
 def _module_path_is_real_nunchaku_package(mod: str) -> bool:
@@ -1788,84 +1742,6 @@ def _patch_load_models_gpu_int8_nunchaku_handoff() -> bool:
     return True
 
 
-def _patch_model_patcher_lora_logs() -> bool:
-    """Log whether LoRA bake uses set_weight (requant) or int8_round fallback."""
-    try:
-        import comfy.model_patcher as mp
-    except ImportError:
-        return False
-
-    original = getattr(mp.ModelPatcher, "patch_weight_to_device", None)
-    if original is None or getattr(original, "_hswq_int8_lora_log", False):
-        return getattr(original, "_hswq_int8_lora_log", False)
-
-    def patch_weight_to_device_logged(self, key, device_to=None, inplace_update=False, return_weight=False, force_cast=False):
-        global _lora_patcher_logs
-        weight, set_func, convert_func = mp.get_key_weight(self.model, key)
-        if key in self.patches:
-            _lora_patcher_stats["calls"] += 1
-            if set_func is not None:
-                _lora_patcher_stats["with_set_func"] += 1
-            else:
-                _lora_patcher_stats["without_set_func"] += 1
-            if convert_func is not None:
-                _lora_patcher_stats["with_convert_func"] += 1
-
-            path = "requant" if set_func is not None else "int8_round"
-            _lora_bake_by_key[key] = path
-            if _lora_patcher_logs < _LORA_PATCHER_LOG_MAX:
-                _lora_patcher_logs += 1
-                wdtype = getattr(weight, "dtype", None)
-                warn = ""
-                if set_func is None and wdtype is not None and str(wdtype) in ("torch.int8", "int8"):
-                    warn = "  << BROKEN for INT8 (LoRA delta will be destroyed)"
-                owners = [
-                    e["lora_name"]
-                    for e in _lora_attach_history
-                    if key in (e.get("applied_unet_keys") or [])
-                ]
-                owner_s = ",".join(owners[:3]) if owners else "-"
-                if len(owners) > 3:
-                    owner_s += f"+{len(owners) - 3}"
-                _console(
-                    f"[HSWQ INT8 LoRA] bake #{_lora_patcher_logs}: key={key} "
-                    f"path={path} lora={owner_s} weight_dtype={wdtype} "
-                    f"convert={'yes' if convert_func else 'no'} "
-                    f"set={'yes' if set_func else 'no'}{warn}"
-                )
-            # After stacked UNet keys are baked, dump per-LoRA summary once
-            target = sum(int(e.get("applied_unet") or 0) for e in _lora_attach_history)
-            if target <= 0:
-                target = int(_lora_attach_last.get("applied_unet") or 0)
-            # Unique baked keys may be less than sum (shared keys across LoRAs)
-            unique_target = len(
-                {
-                    k
-                    for e in _lora_attach_history
-                    for k in (e.get("applied_unet_keys") or [])
-                }
-            ) or target
-            if (
-                unique_target > 0
-                and _lora_patcher_stats["calls"] >= unique_target
-                and not getattr(dump_int8_lora_bake_stats, "_dumped_this_load", False)
-            ):
-                # Do NOT set the flag before dump (that made dump a no-op).
-                dump_int8_lora_bake_stats(force=False)
-
-
-        return original(
-            self,
-            key,
-            device_to=device_to,
-            inplace_update=inplace_update,
-            return_weight=return_weight,
-            force_cast=force_cast,
-        )
-
-    patch_weight_to_device_logged._hswq_int8_lora_log = True
-    mp.ModelPatcher.patch_weight_to_device = patch_weight_to_device_logged
-    return True
 
 
 def _per_lora_bake_verdict(entry: dict) -> tuple[str, int, int, int]:
@@ -1952,304 +1828,12 @@ def dump_int8_lora_bake_stats(force: bool = False) -> None:
             )
 
 
-def _patch_lora_loader_name_context() -> bool:
-    """Capture name from nodes.LoraLoader when any node calls it."""
-    try:
-        import nodes as nodes_mod
-    except ImportError:
-        return False
-
-    LoraLoader = getattr(nodes_mod, "LoraLoader", None)
-    if LoraLoader is None:
-        return False
-    original = getattr(LoraLoader, "load_lora", None)
-    if original is None:
-        return False
-    _NAME_VER = 6
-    if getattr(original, "_hswq_lora_name_ctx_ver", 0) >= _NAME_VER:
-        return True
-    true_orig = getattr(original, "_hswq_orig_load_lora", original)
-
-    def load_lora(self, model, clip, lora_name, strength_model, strength_clip):
-        global _current_lora_name, _current_lora_strength_model, _current_lora_strength_clip
-        prev = (
-            _current_lora_name,
-            _current_lora_strength_model,
-            _current_lora_strength_clip,
-        )
-        _set_current_lora_name(lora_name, strength_model, strength_clip)
-        try:
-            return true_orig(self, model, clip, lora_name, strength_model, strength_clip)
-        finally:
-            (
-                _current_lora_name,
-                _current_lora_strength_model,
-                _current_lora_strength_clip,
-            ) = prev
-
-    load_lora._hswq_lora_name_ctx = True
-    load_lora._hswq_lora_name_ctx_ver = _NAME_VER
-    load_lora._hswq_orig_load_lora = true_orig
-    LoraLoader.load_lora = load_lora
-    return True
 
 
-def _patch_loras_folder_path_name() -> bool:
-    """Any loader that resolves folder_paths 'loras' → capture filename."""
-    try:
-        import folder_paths
-    except ImportError:
-        return False
-
-    _PATH_VER = 3
-    ok = False
-
-    for fname in ("get_full_path", "get_full_path_or_raise"):
-        original = getattr(folder_paths, fname, None)
-        if original is None:
-            continue
-        if getattr(original, "_hswq_lora_path_name_ver", 0) >= _PATH_VER:
-            ok = True
-            continue
-        true_orig = getattr(original, "_hswq_orig_get_full_path", original)
-
-        def _make(orig):
-            def wrapped(folder_name, filename):
-                if folder_name == "loras":
-                    _set_current_lora_name(filename)
-                return orig(folder_name, filename)
-
-            wrapped._hswq_lora_path_name_ver = _PATH_VER
-            wrapped._hswq_orig_get_full_path = orig
-            return wrapped
-
-        setattr(folder_paths, fname, _make(true_orig))
-        ok = True
-    return ok
 
 
-def _patch_load_torch_file_lora_name() -> bool:
-    """Any loader that load_torch_file(lora_path) → capture basename."""
-    try:
-        import comfy.utils as utils_mod
-    except ImportError:
-        return False
-    original = getattr(utils_mod, "load_torch_file", None)
-    if original is None:
-        return False
-    _TORCH_VER = 1
-    if getattr(original, "_hswq_lora_torch_name_ver", 0) >= _TORCH_VER:
-        return True
-    true_orig = getattr(original, "_hswq_orig_load_torch_file", original)
-
-    def load_torch_file(ckpt, *args, **kwargs):
-        if isinstance(ckpt, (str, os.PathLike)):
-            p = str(ckpt)
-            if _path_is_under_loras_dir(p):
-                _set_current_lora_name(p)
-        return true_orig(ckpt, *args, **kwargs)
-
-    load_torch_file._hswq_lora_torch_name_ver = _TORCH_VER
-    load_torch_file._hswq_orig_load_torch_file = true_orig
-    utils_mod.load_torch_file = load_torch_file
-    return True
 
 
-def _patch_load_lora_key_counts() -> bool:
-    """Wrap load_lora + load_lora_for_models for applied/skipped key counts."""
-    try:
-        import comfy.lora as lora_mod
-        import comfy.sd as sd_mod
-        import comfy.weight_adapter as weight_adapter
-    except ImportError:
-        return False
-
-    orig_load_lora = getattr(lora_mod, "load_lora", None)
-    orig_for_models = getattr(sd_mod, "load_lora_for_models", None)
-    if orig_load_lora is None or orig_for_models is None:
-        return False
-
-    _KEY_VER = 7
-    if getattr(orig_for_models, "_hswq_lora_key_count_ver", 0) >= _KEY_VER:
-        _patch_lora_loader_name_context()
-        _patch_loras_folder_path_name()
-        _patch_load_torch_file_lora_name()
-        return True
-
-    if getattr(orig_for_models, "_hswq_lora_key_count", False):
-        orig_for_models = getattr(
-            orig_for_models, "_hswq_orig_for_models", orig_for_models
-        )
-    if getattr(orig_load_lora, "_hswq_lora_key_count", False):
-        orig_load_lora = getattr(orig_load_lora, "_hswq_orig_load_lora", orig_load_lora)
-
-    _ctx = {"patch_dict": {}, "not_mapped": [], "file_keys": 0}
-
-    def load_lora_counted(lora, to_load, log_missing=True):
-        patch_dict = {}
-        loaded_keys = set()
-        for x in to_load:
-            alpha_name = "{}.alpha".format(x)
-            alpha = None
-            if alpha_name in lora.keys():
-                alpha = lora[alpha_name].item()
-                loaded_keys.add(alpha_name)
-
-            dora_scale_name = "{}.dora_scale".format(x)
-            dora_scale = None
-            if dora_scale_name in lora.keys():
-                dora_scale = lora[dora_scale_name]
-                loaded_keys.add(dora_scale_name)
-
-            for adapter_cls in weight_adapter.adapters:
-                adapter = adapter_cls.load(x, lora, alpha, dora_scale, loaded_keys)
-                if adapter is not None:
-                    patch_dict[to_load[x]] = adapter
-                    loaded_keys.update(adapter.loaded_keys)
-                    continue
-
-            w_norm_name = "{}.w_norm".format(x)
-            b_norm_name = "{}.b_norm".format(x)
-            w_norm = lora.get(w_norm_name, None)
-            b_norm = lora.get(b_norm_name, None)
-
-            if w_norm is not None:
-                loaded_keys.add(w_norm_name)
-                patch_dict[to_load[x]] = ("diff", (w_norm,))
-                if b_norm is not None:
-                    loaded_keys.add(b_norm_name)
-                    patch_dict["{}.bias".format(to_load[x][: -len(".weight")])] = (
-                        "diff",
-                        (b_norm,),
-                    )
-
-            diff_name = "{}.diff".format(x)
-            diff_weight = lora.get(diff_name, None)
-            if diff_weight is not None:
-                patch_dict[to_load[x]] = ("diff", (diff_weight,))
-                loaded_keys.add(diff_name)
-
-            diff_bias_name = "{}.diff_b".format(x)
-            diff_bias = lora.get(diff_bias_name, None)
-            if diff_bias is not None:
-                patch_dict["{}.bias".format(to_load[x][: -len(".weight")])] = (
-                    "diff",
-                    (diff_bias,),
-                )
-                loaded_keys.add(diff_bias_name)
-
-            set_weight_name = "{}.set_weight".format(x)
-            set_weight = lora.get(set_weight_name, None)
-            if set_weight is not None:
-                patch_dict[to_load[x]] = ("set", (set_weight,))
-                loaded_keys.add(set_weight_name)
-
-        for key in lora:
-            if key.endswith(".config"):
-                patch_dict[key] = ("config", (lora[key],))
-                loaded_keys.add(key)
-
-        not_mapped = [x for x in lora.keys() if x not in loaded_keys]
-        _ctx["patch_dict"] = patch_dict
-        _ctx["not_mapped"] = not_mapped
-        _ctx["file_keys"] = len(lora) if hasattr(lora, "keys") else 0
-
-        if log_missing:
-            for x in not_mapped:
-                logging.warning("lora key not loaded: {}".format(x))
-
-        return patch_dict
-
-    def load_lora_for_models_counted(
-        model, clip, lora, strength_model, strength_clip, lora_metadata=None
-    ):
-        new_model, new_clip = orig_for_models(
-            model, clip, lora, strength_model, strength_clip, lora_metadata
-        )
-        loaded = _ctx.get("patch_dict") or {}
-        not_mapped = list(_ctx.get("not_mapped") or [])
-        file_key_count = int(_ctx.get("file_keys") or 0)
-        lora_name = _resolve_lora_name(loaded)
-
-        unet_keys = set(new_model.patches.keys()) if new_model is not None else set()
-        if new_clip is not None and hasattr(new_clip, "patcher"):
-            clip_keys = set(new_clip.patcher.patches.keys())
-        else:
-            clip_keys = set()
-
-        try:
-            from comfy.configurable import ConfigurableModule
-        except Exception:
-            ConfigurableModule = None
-
-        def _config_patch_attached(patcher, key):
-            if patcher is None or ConfigurableModule is None:
-                return False
-            if not isinstance(key, str) or not key.endswith(".config"):
-                return False
-            module_name, _, attribute = key.rpartition(".")
-            if attribute != "config":
-                return False
-            try:
-                module = patcher.get_model_object(module_name)
-            except AttributeError:
-                return False
-            return isinstance(module, ConfigurableModule)
-
-        applied_unet_keys = []
-        applied_clip_keys = []
-        mapped_but_not = []
-        add_patches_miss = []
-        for x in loaded:
-            key = x if isinstance(x, str) else x[0]
-            in_u = key in unet_keys
-            in_c = key in clip_keys
-            if not in_u and not in_c and isinstance(key, str) and key.endswith(".config"):
-                if _config_patch_attached(new_model, key):
-                    in_u = True
-                elif new_clip is not None and hasattr(new_clip, "patcher") and _config_patch_attached(new_clip.patcher, key):
-                    in_c = True
-            if in_u:
-                applied_unet_keys.append(key)
-            if in_c:
-                applied_clip_keys.append(key)
-            if not in_u and not in_c:
-                mapped_but_not.append(x)
-                add_patches_miss.append(x)
-
-        applied_unet = len(applied_unet_keys)
-        applied_clip = len(applied_clip_keys)
-
-        entry = {
-            "lora_name": lora_name,
-            "strength_model": strength_model,
-            "strength_clip": strength_clip,
-            "lora_file_keys": file_key_count,
-            "mapped_keys": len(loaded),
-            "applied_unet": applied_unet,
-            "applied_clip": applied_clip,
-            "applied_unet_keys": list(applied_unet_keys),
-            "applied_clip_keys": list(applied_clip_keys),
-            "not_mapped": sorted(str(x) for x in not_mapped),
-            "mapped_but_not_attached": list(mapped_but_not),
-            "add_patches_skipped_unet": list(add_patches_miss),
-        }
-        _lora_attach_last.update(entry)
-        _lora_attach_history.append(dict(entry))
-        _log_lora_slot_attach(entry)
-        return (new_model, new_clip)
-
-    load_lora_counted._hswq_lora_key_count = True
-    load_lora_counted._hswq_orig_load_lora = orig_load_lora
-    load_lora_for_models_counted._hswq_lora_key_count = True
-    load_lora_for_models_counted._hswq_lora_key_count_ver = _KEY_VER
-    load_lora_for_models_counted._hswq_orig_for_models = orig_for_models
-    lora_mod.load_lora = load_lora_counted
-    sd_mod.load_lora_for_models = load_lora_for_models_counted
-    _patch_lora_loader_name_context()
-    _patch_loras_folder_path_name()
-    _patch_load_torch_file_lora_name()
-    return True
 
 
 _COMFY_KITCHEN_INT8_FALLBACK_PATCHED = False
@@ -3590,37 +3174,21 @@ def apply_comfy_quant_int8_patches() -> bool:
     global _PATCHES_APPLIED
     _patch_comfy_kitchen_rms_rope_fallback()
     _patch_comfy_kitchen_int8_gemm_fallback()
-    ok_keys = _patch_load_lora_key_counts()
-    ok_name = _patch_lora_loader_name_context()
-    ok_path = _patch_loras_folder_path_name()
-    ok_torch = _patch_load_torch_file_lora_name()
     ok_lowvram = _patch_lowvram_patch_float_intermediate()
     ok_dyn_bake = _patch_model_patcher_dynamic_int8_lora_bake()
     ok_handoff = _patch_load_models_gpu_int8_nunchaku_handoff()
     ok_controllora = _patch_controllora_int8_dequant()
     # Re-apply ops when patch version bumps (e.g. Conv2d inject gate change).
     ok_ops = _patch_ops_decode_and_conv()
-    # Stock CheckpointLoaderSimple path: open the INT8 conv scope around
-    # load_checkpoint_guess_config when the checkpoint is an SDXL/SD1.5 INT8 pack
-    # (v0.44 stock MixedPrecisionOps has no Conv2d, so without this the conv
-    # weights load as raw int8 lambda casts to fp16 -> inf/NaN black images).
-    try:
-        _patch_checkpoint_loader_simple_int8_scope()
-    except Exception as e:
-        logger.debug("[HSWQ INT8] checkpoint loader scope patch failed: %s", e)
     if _PATCHES_APPLIED:
         return True
     ok_utils = _patch_convert_old_quants()
-    ok_lora_log = _patch_model_patcher_lora_logs()
     if ok_ops:
         _PATCHES_APPLIED = True
         _console(
             "[HSWQ INT8] comfy_quant patches applied "
             f"(Conv2d quant load + decode"
             f"{' + convert_old_quants' if ok_utils else ''}"
-            f"{' + LoRA bake logs' if ok_lora_log else ''}"
-            f"{' + LoRA key counts' if ok_keys else ''}"
-            f"{' + LoRA name' if ok_name or ok_path or ok_torch else ''}"
             f"{' + LowVramPatch float dtype' if ok_lowvram else ''}"
             f"{' + Dynamic INT8 LoRA bake' if ok_dyn_bake else ''}"
             f"{' + INT8→Nunchaku VRAM handoff' if ok_handoff else ''}"
