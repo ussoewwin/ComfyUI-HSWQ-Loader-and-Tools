@@ -7,16 +7,20 @@
 
 ## Overview
 
-**v3.9.0 completes the SDXL ConvRot INT8 separation from global INT8 monkey-patching and removes the shared LoRA/log wrappers from the INT8 patch module.** It contains the two functional commits already on `main` since v3.8.9 (`e53e47a` and `3e8c649`), the SDXL ConvRot INT8 global-patch separation plan addenda recording Gate A-E completion, plus the version, changelog and release-note updates:
+**v3.9.0 completes the SDXL ConvRot INT8 separation from global INT8 monkey-patching and removes the shared LoRA/log wrappers from the INT8 patch module.** It contains the two functional commits initially shipped for this version (`e53e47a` and `3e8c649`), plus the post-audit loader fix (`0a01c7b`), the SDXL ConvRot INT8 global-patch separation plan addenda recording Gate A-E completion, and the version, changelog and release-note updates:
 
 1. **`.config`-keyed LoRA key handling and Status counting fixed** (commit `e53e47a7876d8883b5432353eb64a85b4d555ff1`, `Fix HSWQ load_lora_counted .config key handling and Status counting`). `load_lora_counted` now mirrors the core `.config` loop (`patch_dict[key] = ("config", (lora[key],))`, `loaded_keys.add(key)`; `_KEY_VER` 6 -> 7), `load_lora_for_models_counted` adds `_config_patch_attached()` (checks `ConfigurableModule` through `get_model_object`) so applied `.config` keys count in `applied_unet` / `applied_clip`, and `_per_lora_bake_verdict` excludes `.config` keys from bakeable keys and returns `N/A_CONFIG_only` for config-only LoRAs. The same fix is applied to the duplicate implementation in `nodes/qwen image convrot w4a8/comfy_quant_w4a8.py`.
 2. **Shared LoRA/log wrappers removed from `patches/comfy_quant_int8.py`** (commit `3e8c649eccd0acf751094a70b710b3c500c4d350`, `Remove shared LoRA/log wrappers and stock checkpoint INT8 scope`). Removes `_patch_checkpoint_loader_simple_int8_scope`, `_patch_model_patcher_lora_logs`, `_patch_lora_loader_name_context`, `_patch_loras_folder_path_name`, `_patch_load_torch_file_lora_name` and `_patch_load_lora_key_counts` together with their calls and flags in `apply_comfy_quant_int8_patches()` (432 deletions, 0 insertions). After this removal the stock ComfyUI functions for LoRA loading and checkpoint loading are measured again on a fresh process.
 3. **SDXL ConvRot INT8 global-patch separation plan completed** (`md/2026-12-27_sdxl_convrot_int8_global_patch_separation_plan.md` Sections 9-19): Gate A strict `is` identity 26/26 unchanged, Gate B model inspection and formal Owner acceptance, Gate C 25-seed results (LoRA-free PASS; LoRA-enabled FAIL closed by Owner as quantized-model accuracy, not a loader defect), Gate D ordering pairs and `.config` LoRA verification, Gate E hygiene, final report, and the SDXL LoRA effectiveness run without global wrappers.
+4. **SDXL ConvRot INT8 loader audit fixes after the initial v3.9.0 upload** (commit `0a01c7b59ffa15df9014d4d1171fe50aadc58226`, `Fix SDXL ConvRot INT8 loader device routing, partial reload factories and wrapper unwrap`). Fixes `device` being ignored on UNet/CLIP `load_device`, makes the MODEL and CLIP `cached_patcher_init` factories reload only their own half, and resolves base `mixed_precision_ops` / `_load_quantized_module` beneath closure-only or multi-family wrappers via BFS and a restored local scope. DiT-lock compute path is kept unchanged per Owner ruling; normal-load outputs and Qwen W4A8 regression output are `max_diff=0` with identical IDAT SHA-256.
 
 | Area | Summary of change | Main files |
 | --- | --- | --- |
 | **Fixed** | `.config`-keyed LoRA keys handled and counted: `load_lora_counted` / `load_lora_for_models_counted` mirror core (`.config` in `patch_dict` / `loaded_keys`, `_config_patch_attached()`, `_KEY_VER` 6 -> 7); `_per_lora_bake_verdict` excludes `.config` keys and returns `N/A_CONFIG_only` | `patches/comfy_quant_int8.py`, `nodes/qwen image convrot w4a8/comfy_quant_w4a8.py` |
 | **Removed** | Six shared LoRA/log wrappers and their calls/flags removed from `apply_comfy_quant_int8_patches()` (432 deletions, 0 insertions); stock `ModelPatcher.patch_weight_to_device`, `comfy.lora.load_lora`, `comfy.sd.load_lora_for_models`, `nodes.LoraLoader.load_lora`, `folder_paths.get_full_path` / `get_full_path_or_raise` and `comfy.sd.load_checkpoint_guess_config` measured again after a fresh restart | `patches/comfy_quant_int8.py` |
+| **Fixed** | `device` option forwarded explicitly via `model_options["load_device"]` and `te_model_options["load_device"]` (previously ignored because `mm.get_torch_device` / `text_encoder_device` were wrapped by another custom node); `__init__.py` inner branch `device=None` fixed to `device=device` | `patches/comfy_quant_int8.py`, `__init__.py` |
+| **Fixed** | `cached_patcher_init` factories reload only their target side (`output_model` / `output_clip` passed to `load_state_dict_guess_config`): MODEL factory skips CLIP, CLIP factory skips UNet load and GPU force-full-load | `patches/comfy_quant_int8.py` |
+| **Fixed** | Base `mixed_precision_ops` / `_load_quantized_module` resolved via BFS over unwrap attributes and closure freevars; local restored scope around `load_state_dict_guess_config` so other families' wrappers cannot crash or alter SDXL loads | `nodes/sdxl_convrot_int8/sdxl_conv2d_ops.py`, `patches/comfy_quant_int8.py` |
 | **Docs** | SDXL ConvRot INT8 global-patch separation plan addenda Sections 9-19 (Gate A-E, final report, SDXL LoRA effectiveness without global wrappers) | `md/2026-12-27_sdxl_convrot_int8_global_patch_separation_plan.md` |
 | **Version / Changelog** | `__version__` and `pyproject.toml` bumped to `3.9.0`; `changelog.md` and `zhmd/CHANGELOG.md` v3.9.0 entries; English and Chinese release notes | `pyproject.toml`, `__init__.py`, `changelog.md`, `zhmd/CHANGELOG.md`, `release/_release_v3.9.0_body_en.md`, `zhmd/v3.9.0.md` |
 
@@ -133,11 +137,67 @@ Protocol: 25 canonical seeds, 1024x1024, steps 25, cfg 7.0, dpmpp_2m / karras, d
 
 ---
 
-## 4. Scope, limitations, and explicitly unmeasured items
+## 4. Post-audit SDXL ConvRot INT8 loader fixes (`0a01c7b`)
+
+Commit `0a01c7b59ffa15df9014d4d1171fe50aadc58226` (`Fix SDXL ConvRot INT8 loader device routing, partial reload factories and wrapper unwrap`, 3 files changed, 123 insertions / 60 deletions) was added after the first public upload of v3.9.0 and is included in the updated `v3.9.0` tag. It fixes three defects found by a code audit of the separated SDXL ConvRot INT8 loader without changing the normal load compute path (the section numbers of the `Scope, limitations` section below shift from Section 4 to Section 5).
+
+### 4.1 `device` option was ignored on UNet and CLIP load devices
+
+- Root cause (measured on production ComfyUI): `model_management.get_torch_device` and `model_management.text_encoder_device` were wrapped by `ComfyUI-NunchakuFluxLoraStacker` (`nodes/multigpu/__init__.py` L283 `get_torch_device_patched` and L294 `text_encoder_device_patched`, measured via in-process function inspection). That wrapper does not read this package's `current_device`, so calling `set_current_device(device)` alone never affected the loader. `load_checkpoint_sdxl_hswq_weight_dtype` only computed a local `load_device` for disabled-format checks and never set `model_options["load_device"]` or `te_model_options["load_device"]`.
+- Before-fix measurement (fresh process, prompt `baca8a4b-122a-45c5-9f41-425f65ede61d`, node 3): `device="cpu"` produced `model.load_device = cuda:0` and `clip.patcher.load_device = cuda:0`.
+- Fix: when `device` is not `None`, `load_checkpoint_sdxl_hswq_weight_dtype` sets `model_options["load_device"] = torch.device(device)` and `te_model_options["load_device"] = torch.device(device)`. The inner `HSWQCheckpointLoader.load_checkpoint` branch in `__init__.py` that hardcoded `device=None` now forwards `device=device`. `disable_dynamic` is also forwarded on the dispatch and non-INT8 fallback paths.
+- After-fix measurement: `device="cpu"` gives `model_load_device="cpu"` and `clip_load_device="cpu"`; `device="cuda:0"` gives `"cuda:0"` for both. Scope limit: `load_device` values are measured; sampling execution on `device="cpu"` is **unmeasured**.
+
+### 4.2 `cached_patcher_init` reload factories loaded both UNet and CLIP
+
+- Root cause: `_reload_sdxl_int8_clip_patcher` called `load_checkpoint_sdxl_hswq_weight_dtype` with `output_model=True` hardcoded, so reloading the CLIP patcher (`ModelPatcher.clone(disable_dynamic=True)` / `deepclone_multigpu`, `model_patcher.py` L441 / L523) built the full SDXL UNet and ran `load_models_gpu(..., force_full_load=True)` just to return `out[1].patcher`. Symmetrically, `_reload_sdxl_int8_patcher` also built and discarded the full CLIP. Stock `load_checkpoint_guess_config` (`sd.py` L2382) uses `output_vae=False, output_clip=False` for MODEL reload, and `load_checkpoint_clip_patcher` (`sd.py` L2391) uses `output_model=False` for CLIP reload.
+- Fix: `load_checkpoint_sdxl_hswq_weight_dtype` accepts `output_model=True, output_clip=True` and passes both to `comfy.sd.load_state_dict_guess_config`. `_reload_sdxl_int8_patcher` calls it with `output_model=True, output_clip=False`; `_reload_sdxl_int8_clip_patcher` calls it with `output_model=False, output_clip=True`. Registrations remain 2-element tuples whose factories return a `ModelPatcher` (`out[0]` / `out[1].patcher`) and forward `disable_dynamic`.
+- After-fix measurement (in-process spy on `comfy.sd.load_state_dict_guess_config`, restored by `is` identity afterwards: `restored_lsgc: true`):
+  - `_reload_sdxl_int8_patcher(..., disable_dynamic=False)` called with `{"output_model": true, "output_clip": false, "disable_dynamic": false}` and returned `ModelPatcherDynamic` (`is_model_patcher: true`, `dynamic: true`).
+  - `_reload_sdxl_int8_clip_patcher(..., disable_dynamic=True)` called with `{"output_model": false, "output_clip": true, "disable_dynamic": true}` and returned a non-dynamic `ModelPatcher` (`is_model_patcher: true`, `dynamic: false`).
+  - Real-node workflow `CreateHookLora` (strength 0 / 0) -> `SetClipHooks` (`clip.clone(disable_dynamic=True)`) -> `CLIPTextEncode` -> `KSampler` -> `VAEDecode` -> `SaveImage`: `status: success` (prompt `b2ba5027-348f-4e3d-8180-a68929b71282`).
+
+### 4.3 Wrapper unwrap robustness against other families' global wrappers
+
+- Root cause: `_stock_mixed_precision_ops()` in `sdxl_conv2d_ops.py` followed only three unwrap attributes (`_hswq_orig_mixed_precision_ops`, `_hswq_nvfp4_orig_mp`, `__wrapped__`) and never inspected closures. `patches/zimage_fp8_torchcompile.py` installs `patched_mixed_precision_ops` on `comfy.ops.mixed_precision_ops` with no unwrap attribute and keeps the wrapped function only in closure freevar `original_mixed_precision_ops`.
+  - Before-fix measurement: with `patched_mixed_precision_ops` set on `comfy.ops.mixed_precision_ops`, calling `_stock_mixed_precision_ops()` raised `RuntimeError: SDXL ConvRot INT8: could not resolve unwrapped stock comfy.ops.mixed_precision_ops (got patched_mixed_precision_ops module=zz_audit_zt)`.
+  - `_stock_load_quantized_module()` also returned the global `comfy.ops._load_quantized_module` unchanged (measured `load_q_wrapper_leak: true`), so family wrappers on `_load_quantized_module` (some of which clear `params.convrot`) were invoked during SDXL loads. Moreover, `Linear._load_from_state_dict` resolves `comfy.ops._load_quantized_module` from module globals at call time, so a local `custom_operations` object alone could not bypass them.
+- Fix:
+  - Added `_resolve_base_comfy_ops_callable(fn, target_name)` performing a breadth-first walk over `_PREV_ATTRS` (`_hswq_nvfp4_orig_mp`, `_hswq_orig_mixed_precision_ops`, `_hswq_w4a8_orig_mp`, `_hswq_qwen_w4a8_orig_mp`, `__wrapped__`) and closure freevars, stopping at a `comfy.ops`-module function named `target_name` (the module baseline, including prestartup DiT-lock functions). Both `_stock_mixed_precision_ops()` and `_stock_load_quantized_module()` now use it.
+  - Inside `load_checkpoint_sdxl_hswq_weight_dtype`, `comfy.ops._load_quantized_module` is set to that base callable only during the `load_state_dict_guess_config` call inside a `try ... finally` block, restoring the exact saved global object afterwards (protects Linear, CLIP and `SDXLQuantizedConv2d` loads alike without stripping other families' wrappers).
+- After-fix measurements (temporary in-process checks on production ComfyUI, all temporary hooks restored):
+  - With `zimage_fp8_torchcompile` `patched_mixed_precision_ops` installed globally: SDXL loaded with `loaded_ok: true` (Linear 583 quantized, Conv2d 7 quantized with `SDXLConvRot4DInt8Layout` and `convrot: True` 7/7, `Linear.forward_comfy_cast_weights` from the base `<hswq-dit-lock mixed_precision_ops>` rather than the wrapper); `restored_mp: true` afterwards.
+  - With a simulated external `_load_quantized_module` wrapper that rewrites `params.convrot=False` on `int8_tensorwise` modules: `external_wrapper_calls_during_sdxl_load = 0`, `global_lq_untouched_after_load: true`, 583 quantized Linear layers keep their ConvRot layout and all 7 quantized Conv2d layers keep `convrot: True` (`convrot_t: 7`, `convrot_f: 0`); `restored_lq: true` afterwards.
+
+### 4.4 Non-regression and non-SDXL measurements (production ComfyUI via MCP)
+
+Protocol: `HSWQCheckpointLoader` `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors`, `weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`, VAE `sdxl_vae.safetensors`, 1024x1024, steps 20, cfg 5.0, euler/simple, seed 42, prompt `masterpiece, best quality, 1girl, solo, standing, simple background`, negative empty. Instruments: `get_image`/file PNG IDAT SHA-256 and PIL/NumPy RGB int32 absolute pixel diff.
+
+| Test | IDAT SHA-256 | Pixel comparison vs pre-fix baseline |
+| --- | --- | --- |
+| SDXL LoRA-free | `b9206b96006127fcbf8d66f0e94c6e78efb040d1da65bdccae4112e134e21ade` | `max_diff=0`, `mean_diff=0.0` |
+| SDXL + `LoraLoader` `Quality\add-detail-xl.safetensors` (1.0 / 1.0) | `6443c7ca2451232b65b87e8741ea061f5ce448b0f5f8ca67578e4b12c1b69b8f` | `max_diff=0`, `mean_diff=0.0` |
+| Qwen Image W4A8 non-SDXL regression (same protocol as Section 3.4) | `c7f2e5ef892ead47315c751a76c06cf24535a4534757ad171a0959b656931390` | IDAT identical to Qwen baseline; `status: success` |
+
+- Gate A identity (`get_system_stats action:"identity"`, baseline `sdxl_fix_gate_a` on PID 49616, compared after the LoRA run): `target_count: 26`, `same_count: 26`, `all_unchanged: true`, `changed: []` (24 `same` + 2 `unchanged_absent`).
+
+### 4.5 Compute path note — DiT-lock kept unchanged by Owner ruling
+
+Audit measurements also established which compute path the separated SDXL loader actually executes:
+
+- Prestartup `patches/comfy_dit_quant_lock.py` compiles replacement functions into `comfy.ops` globals (`mixed_precision_ops`, `_load_quantized_module`, `cast_bias_weight`, `resolve_cast_module_with_vbar` and `MixedPrecisionOp.can_use_quantized_matmul` measured on live PID 40828 with `co_filename = "<hswq-dit-lock ...>"`). These are part of the process's base `comfy.ops` module functions.
+- **UNet Linear layers (583 quantized):** measured with scoped `torch.ops.comfy_kitchen.int8_linear` and `QuantizedTensor.dequantize` counters over 2 KSampler steps (`baca8a4b` node 1 vs node 2). `int8_linear` calls = **1,166** (= 583 x 2) both with DiT-lock active and with DiT-lock disabled (stock logic); `QuantizedTensor.dequantize` on UNet Linear calls = 0. UNet therefore runs INT8 `int8_linear` kernels on the current `MixedPrecisionOps` path whether DiT-lock is enabled or not.
+- **CLIP Linear layers (text encoders):** `build_sdxl_clip_operations` builds ops with `full_precision_mm=True`, but DiT-lock's `_load_quantized_module` forces `_full_precision_mm=False` on the 132 quantized Linear instances. Measured per text encode: with DiT-lock active, `int8_linear` = **132** calls and `QuantizedTensor.dequantize` = **0**; with DiT-lock disabled (`_dit_quant_lock` temporarily returning False inside the measurement scope, restored afterwards), all 266 CLIP Linear modules measured `full_precision_mm=True` and `int8_linear` = **0** calls while `QuantizedTensor.dequantize` = **132**.
+- Disabling DiT-lock changes the output (2-step `latent_sum` **-65217.5859375 -> -65785.09375**, `latent_norm` 955.203 -> 958.662). Per Owner ruling ("DiT-lock is to be kept as it currently is" / 現状維持), DiT-lock is **left unchanged** in v3.9.0, and this post-audit fix keeps the existing compute path intact (hence the `max_diff=0` results in Section 4.4).
+
+---
+
+## 5. Scope, limitations, and explicitly unmeasured items
 
 - The SDXL LoRA dependency on `LowVramPatch` / dynamic bake wrappers was not separately measured or decided, and `SDXLModelPatcher` / a per-instance SDXL patcher is not implemented; the Section 19 run measured LoRA effectiveness without global wrappers on the stated workflow only.
 - The individual necessity of `_patch_comfy_kitchen_rms_rope_fallback` for SDXL is **unmeasured**; it is retained globally as the Blackwell `sm_120` safety fallback.
 - The pre-change SDXL 25-seed value for the former custom Linear INT8 path and an `int8_linear_calls` comparison are **not recorded**; the current design uses stock `MixedPrecisionOps` (dequant + FP linear).
+  - **Correction (2027-01-02 audit, Section 4.5)**: the previous sentence's parenthetical description "dequant + FP linear" is inaccurate for the actual runtime path. Measured `int8_linear` calls are 1,166 over 2 UNet steps on 583 INT8 Linear layers, and the CLIP Linear layers also run `int8_linear` (132 calls per encode) under the process baseline DiT-lock ops. DiT-lock is intentionally kept unchanged per Owner ruling, and `int8_linear_calls` with DiT-lock disabled was measured only for this audit's 2-step A/B check (UNet 1,166; CLIP 0), not for a 25-seed trajectory comparison.
 - Excluded targets: SDXL ConvRot NVFP4 (retired), Z-Image NVFP4 parity (`use_tc=False`, TC-only design).
 - Verified on the local production ComfyUI via ComfyUI MCP only; no other environment was measured.
 
