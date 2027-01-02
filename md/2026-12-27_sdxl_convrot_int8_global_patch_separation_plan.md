@@ -506,3 +506,54 @@ Sources used for this status check: repository `git log` / `git diff` at HEAD `6
 - [ ] Measure whether SDXL LoRA requires `LowVramPatch` / Dynamic bake wrappers (LoRA-enabled 25-seed gate); implement per-instance SDXL patcher only if measured necessary (Owner instruction required).
 - [ ] Global removal of the 5 log/LoRA wrappers (`load_lora_counted` `.config` fix or removal), `_patch_checkpoint_loader_simple_int8_scope` and other shared apply pieces: only after non-SDXL families that call `apply_comfy_quant_int8_patches()` pass Gate D (S-4/S-5 global part; `_int8_quant_conv_scope` definition stays per 7.3).
 - [ ] Final report on the restarted live instance covering all measured values and all still-unmeasured items above (push only on Owner's explicit instruction).
+
+## 9. Progress Addendum (2027-01-02): Gate A strict `is` identity measurement completed via ComfyUI MCP
+
+This addendum records the Gate A measurement results. It does not rewrite any earlier text; the Gate A "NOT COMPLETE / strict `is` identity unmeasured" statements in Sections 8.3 and 8.6 are kept as historical records and are superseded by this section.
+
+### 9.1 Instrument (comfyui-mcp fork)
+
+- Fork repository `ussoewwin/comfyui-mcp`: commits `7bd4b458` (runtime identity probe) and `e5c98c4f` (worker_state mode) add `get_system_stats action:"identity"` to the ComfyUI MCP server:
+  - modes: `snapshot`, `baseline`, `compare`, `list`, `clear`, `install`, `worker_state`.
+  - `baseline` stores live object references inside the ComfyUI Python process under a name; `compare` re-resolves the targets and reports strict `is` identity against those references. Each entry reports `id`, type, module, qualname and code file/line (bound methods are unwrapped via `__func__`).
+  - the built-in Gate A preset contains 26 targets covering Sections 3 and 7.7: the Section 3 list plus `LowVramPatch.__call__`, `ModelPatcher.patch_weight_to_device`, `comfy.lora.load_lora`, `comfy.sd.load_lora_for_models`, `lumina.model.modulate`, `lumina.model.apply_gate`, `comfy.weight_adapter.lora.LoraDiff.calculate_weight`, `TensorWiseINT8Layout.dequantize` / `dequantize_embedding`, `comfy_kitchen.backends.cuda.int8_linear` and the three `_LAYOUT_DISPATCH_TABLE` entries (`aten.linear.default` / `aten.mm.default` / `aten.addmm.default`).
+- Companion custom node `comfyui_mcp_probe` (probe_version 2, route `POST /comfyui_mcp_probe/identity`, loopback callers only) is installed in ComfyUI `custom_nodes` (file synced from the comfyui-mcp fork). It also registers node `MCPProbeRuntimeState`, executed in ComfyUI's prompt worker thread, which reads the HSWQ ConvRot scope flags on that thread and returns JSON text.
+- `mode:"worker_state"` posts a one-node workflow containing `MCPProbeRuntimeState`, waits for its history entry and returns that JSON text: `pid`, `thread_ident`, `thread_name`, `loader_module`, `tls_found`, `scope_active_attr_present` / `scope_active` (presence and value of `_int8_quant_conv_tls.active` on the prompt worker thread) and `should_inject_int8_conv` (return of `_should_inject_int8_conv({})` on the same thread). This mode exists because `_int8_quant_conv_tls` is a `threading.local`; the probe HTTP handler runs on the aiohttp thread and cannot read the prompt worker thread's value.
+
+### 9.2 Gate A run on a freshly started process (MCP only)
+
+All measurements below were made through ComfyUI MCP on the production ComfyUI instance.
+
+- Restart: fresh ComfyUI process PID 44632 started 2027-01-02 13:36:24 JST.
+- Baseline: `action:"identity" mode:"baseline" name:"gate_a"` captured immediately after start (probe_version 2). 26 targets: 24 present, 2 `unchanged_absent` (9.3).
+- Pre-existing baseline wrappers recorded by the baseline (all `same` after the SDXL load): `comfy.ops.mixed_precision_ops` and `comfy.ops._load_quantized_module` (`<hswq-dit-lock ...>` wrappers), `comfy.sd.load_state_dict_guess_config` (`_patch_load_state_dict_guess_config_int8.<locals>._safe_load_state_dict_guess_config`), `comfy.utils.load_torch_file` (`install_upscale_pth_compat.<locals>.load_torch_file`), `comfy.model_management.load_models_gpu` (`install_zimage_svdq_cpu_offload_support.<locals>.load_models_gpu_with_guard`), `comfy.ldm.lumina.model.modulate` / `apply_gate` (`nunchaku_lora_stacker_patches.zimage_fp8_torchcompile` wrappers).
+- SDXL ConvRot INT8 load and run: `HSWQCheckpointLoader` with `waiIllustriousSDXL_v170_hswq_1on_re590_convrot_int8.safetensors`, `weight_dtype:"SDXL ConvRot INT8"`, `device:"cuda:0"`; `sdxl_vae.safetensors`; 1024x1024; steps 20; cfg 5; euler/simple; seed 42. Prompt `e0d26ff3-155d-4df4-8fff-e99197cab153`: status success, 12.18 s history duration. Log line: `[SDXL INT8] Loading checkpoint on stock MixedPrecisionOps (unet comfy_quant=590, clip_g remapped=126)`. Output `hswq_gate_a_sdxl_int8_00003_.png` directly viewed as a normal image.
+  - `mode:"compare" name:"gate_a"` after the run: `target_count: 26`, `same_count: 26`, `all_unchanged: true`, `changed: []`.
+- Non-SDXL identity check: after the SDXL INT8 load, stock `CheckpointLoaderSimple` with `waiIllustriousSDXL_v170.safetensors` (FP16), `sdxl_vae.safetensors`, same 1024x1024 / steps 20 / cfg 5 / euler / simple / seed 42. Prompt `6ba94f23-fa25-4668-921a-66a405e7d089`: status success, 14.71 s history duration. Output `hswq_gate_a_sdxl_fp16_00003_.png` directly viewed as a normal image.
+  - `mode:"compare" name:"gate_a"` after the run: `target_count: 26`, `same_count: 26`, `all_unchanged: true`, `changed: []`.
+- Logs since the restart: 0 `Traceback`, `Exception`, `unexpected`, `ERROR`.
+- An earlier Gate A strict `is` run on fresh process PID 36480 (2027-01-02 13:16-13:19 JST, before `mode:"worker_state"` existed) also returned `same_count: 26` / `target_count: 26` / `all_unchanged: true` after SDXL ConvRot INT8 (`1a873999-6c59-45c1-b74e-69d8f02d92e6`, 16.38 s) and after SDXL FP16 (`0b98e65e-024c-4063-8eac-099a0ad78cca`, 15.12 s).
+
+### 9.3 `unchanged_absent` targets
+
+- `comfy.ops._decode_comfy_quant_conf`: absent in stock ComfyUI 0.50.0 (the name is only set on `comfy.ops` by HSWQ patch paths); absent before and after.
+- `comfy.weight_adapter.lora.LoraDiff.calculate_weight`: in ComfyUI 0.50.0 `calculate_weight` is defined on `LoRAAdapter`, not `LoraDiff`; absent before and after.
+
+### 9.4 Worker-thread HSWQ ConvRot scope flags (direct measurement)
+
+`mode:"worker_state"` results (all `probe_version: 2`, `pid: 44632`, `thread_ident: 9392`, `thread_name: "Thread-32 (prompt_worker)"`, `loader_module: "...patches.comfy_quant_int8"`, `tls_found: true`):
+
+| Point | prompt_id | scope_active_attr_present | scope_active | should_inject_int8_conv |
+| --- | --- | --- | --- | --- |
+| fresh start (before any model load) | `cc621cfd-c7f2-42b0-9028-b8454dbcc559` | false | null | false |
+| after SDXL ConvRot INT8 load/run | `515dfc3f-561c-4517-a101-fc8b5aff5875` | false | null | false |
+| after SDXL FP16 (stock) run | `1948c049-c09c-4e5a-9068-56989b1f29e1` | false | null | false |
+
+`scope_active: null` means the `active` attribute was never set on the prompt worker thread's `threading.local` (scope not used); `should_inject_int8_conv: false` is the return of `_should_inject_int8_conv({})` read on the same thread.
+
+### 9.5 Updated Gate A status (supersedes the Gate A entries of 8.3 and 8.6)
+
+- [x] Gate A strict `is` identity measurement across SDXL load on a freshly started process (26-target list, baseline right after import, MCP-only method): measured; 26/26 unchanged (`same` 24 + `unchanged_absent` 2) after SDXL ConvRot INT8 load/run and after the non-SDXL SDXL FP16 stock run.
+- [x] `comfy_kitchen` linear handler override not armed by SDXL load: covered by the identity comparison of `comfy_kitchen.backends.cuda.int8_linear`, `TensorWiseINT8Layout.dequantize` / `dequantize_embedding` and the three `_LAYOUT_DISPATCH_TABLE` entries (all `same`).
+- [x] Non-SDXL identity check: SDXL FP16 via stock `CheckpointLoaderSimple` run after the SDXL INT8 load -> normal image, identities unchanged, prompt-worker-thread scope flags not active (`scope_active: null`, `should_inject_int8_conv: false`).
+- Gate B, Gate C (LoRA-enabled), Gate D remaining pairs, SDXL LoRA per-instance measurement, shared wrapper cleanup and the final report remain as stated in Section 3, 8.3 and 8.6; this addendum changes only Gate A.
