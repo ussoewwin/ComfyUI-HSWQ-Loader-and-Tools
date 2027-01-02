@@ -468,3 +468,59 @@ Following the same rule as Section 8, this addendum does **not** rewrite earlier
 - [ ] Phase 3 (H-3 `linear_input_act` fusion per family; Gate C / D / E) - not started (0 `linear_input_act(` calls in loader code).
 - [ ] Phase 4 (`nunchaku-hswq` package; Gates P0-P4, D, E) - not started.
 - [ ] Final cross-plan report with all measured values and all still-unmeasured items explicitly separated (commit and push only on Owner's explicit instruction).
+
+## 10. Progress Addendum (2027-01-02): Phase 2 closed (v3.9.0) and post-SDXL plan status re-verified
+
+This addendum does not rewrite earlier text. Status statements that conflict with this section (the header Position line "Phase 2 ... is not implemented yet", 9.1 "Not yet complete in Phase 2", 9.2 caller line numbers at `25b2e9d`, and the 9.5 "Phase 2 residual items" unchecked entry) are kept as historical records and are superseded here where they differ. All facts below were verified on 2027-01-02 at repository HEAD `ac6c9c11f24096f79750e4b4b0c4e5060c00981f` (`main` = `origin/main`, working tree clean).
+
+### 10.1 Phase 2 (SDXL ConvRot INT8 separation) is complete and released as v3.9.0
+
+- The SDXL separation plan (`md/2026-12-27_sdxl_convrot_int8_global_patch_separation_plan.md`) now records all Gates complete/closed, a final report (Sections 9-19) and 0 unchecked checklist items:
+  - Gate A: strict `is` identity 26/26 unchanged (24 `same` + 2 `unchanged_absent`); prompt-worker-thread scope flags not active (Section 9).
+  - Gate B: measured and formally accepted by Owner, including the missing two log lines deviation (Sections 10, 16).
+  - Gate C: LoRA-free re-run PASS (mean final cosine 0.9504542, bifurcated 0/25); LoRA-enabled FAIL (mean 0.9490918 < 0.95; bifurcated 0/25) closed by Owner ruling as HSWQ quantized-model accuracy, not a loader defect (Sections 11, 15).
+  - Gate D: complete - `.config`-keyed LoRA fix and verification, Qwen W4A8 ordering pairs, Z-Image hybrid TC ordering pairs, all `max_diff=0` (Sections 13, 14).
+  - Shared wrapper removal: commit `3e8c649` removed the 5 log/LoRA wrappers and `_patch_checkpoint_loader_simple_int8_scope` (432 deletions, 0 insertions); functional shared apply pieces were retained per Owner clarification (Section 17).
+  - SDXL LoRA effectiveness without global wrappers: measured with stock `LowVramPatch.__call__` and `ModelPatcherDynamic.load`; no per-instance SDXL patcher is required for this measured path (Section 19).
+- Additional commits and release steps after `25b2e9d`:
+  - `e53e47a` Fix HSWQ load_lora_counted .config key handling and Status counting.
+  - `0a01c7b` SDXL ConvRot INT8 loader audit fixes: device option routing (`model_options["load_device"]` / `te_model_options["load_device"]`), partial reload factories (`output_model` / `output_clip`), and wrapper unwrap (`_resolve_base_comfy_ops_callable`, local base `_load_quantized_module` scope). Non-regression outputs `max_diff=0` (IDAT unchanged); Gate A identity 26/26 unchanged.
+  - `cf9bfba` version bump to 3.9.0; `6754528` v3.9.0 changelog entry; `6578492` v3.9.0 EN/ZH release notes; `c6a9e8e` bilingual release-note sync; `ac6c9c1` v3.9.0 release notes updated with the `0a01c7b` audit fixes (Verified).
+  - Tag `v3.9.0`: annotated signed tag object `4123a34caba696fc74ab402da1c014af5a26784a` -> commit `ac6c9c11f24096f79750e4b4b0c4e5060c00981f`. GitHub Release `v3.9.0` is published (`isDraft=false`, `isPrerelease=false`).
+- Items not reflected in the SDXL separation plan body (instruction scope for 2027-01-02 was code plus release notes): `0a01c7b` and the DiT-lock measurement are recorded in the v3.9.0 release notes (`release/_release_v3.9.0_body_en.md` Section 4 / 4.5) but not appended to the SDXL separation plan document; the v3.9.0 changelog entry does not include `0a01c7b`.
+- Phase 2 residuals recorded in SDXL plan Sections 18.2 / 19 (not blocking Phase 2 closure): the individual necessity of `_patch_comfy_kitchen_rms_rope_fallback` for SDXL is unmeasured (retained globally as the Blackwell sm_120 safety fallback); the pre-change SDXL 25-seed value for the old custom Linear INT8 path and the `int8_linear_calls` comparison are not recorded; SDXL plan Section 18.2 still contains the old sentence "the current design uses stock MixedPrecisionOps (dequant + FP linear)", which conflicts with the DiT-lock measurement (10.3) - the release notes Section 4.5 record the correction, the plan body is not edited; `device="cpu"` sampling execution itself is unmeasured (only the `load_device` values were measured).
+
+### 10.2 Shared global patch state at HEAD `ac6c9c1` (after `3e8c649`)
+
+- `apply_comfy_quant_int8_patches()` remains at `patches/comfy_quant_int8.py` L3172. At HEAD it arms: `_patch_comfy_kitchen_rms_rope_fallback`, `_patch_comfy_kitchen_int8_gemm_fallback`, `_patch_lowvram_patch_float_intermediate`, `_patch_model_patcher_dynamic_int8_lora_bake`, `_patch_load_models_gpu_int8_nunchaku_handoff`, `_patch_controllora_int8_dequant`, `_patch_ops_decode_and_conv`, `_patch_convert_old_quants`.
+- Removed in `3e8c649` (0 remaining occurrences at HEAD): `_patch_checkpoint_loader_simple_int8_scope`, `_patch_model_patcher_lora_logs`, `_patch_lora_loader_name_context`, `_patch_loras_folder_path_name`, `_patch_load_torch_file_lora_name`, `_patch_load_lora_key_counts`. The HSWQ global wrap of `comfy.sd.load_checkpoint_guess_config`, the LoRA-name/path log wrappers and the key-count wrapper no longer exist; SDXL plan Section 17 measured stock identities after a fresh restart (`comfy.lora.load_lora` = core, `comfy.sd.load_lora_for_models` = core, `nodes.LoraLoader.load_lora` = stock, `ModelPatcher.patch_weight_to_device` = stock).
+- Current callers of `apply_comfy_quant_int8_patches()` (grep at HEAD `ac6c9c1`): `patches/comfy_quant_int8.py:3079` (`_patch_load_state_dict_guess_config_int8`, SAM3 gate), `patches/comfy_quant_int8.py:3415` (`load_unet_hswq_weight_dtype`, `elif is_int8` branch), `nodes/flux1 convrot w4a8/flux1_w4a8_load_unet.py:64`, `nodes/qwen image convrot w4a8/qwen_w4a8_load_unet.py:70`, `nodes/zimage_convrot_nvfp4/load_unet.py:162`, `nodes/hswq_load_convrot_int8_sam3.py:138`, `nodes/hswq_sam3_detect.py:172`.
+- E11 still applies: Qwen W4A8, Flux1 W4A8, Z-Image NVFP4 and SAM3 loads still call `apply_comfy_quant_int8_patches()` on their own loads and arm these global patches; Krea2's package remains retired (9.2).
+
+### 10.3 DiT-lock baseline fact (measured 2027-01-02; Owner ruling: keep as is)
+
+- In this installation, the process baseline `comfy.ops.mixed_precision_ops`, `comfy.ops._load_quantized_module`, `cast_bias_weight`, `resolve_cast_module_with_vbar` and `MixedPrecisionOp.can_use_quantized_matmul` are prestartup wrappers installed by `patches/comfy_dit_quant_lock.py` (`co_filename = "<hswq-dit-lock ...>"`), not pristine ComfyUI 0.50.0 functions.
+- Measured A/B (2 KSampler steps, same loader/process): SDXL UNet 583 quantized Linear layers call `int8_linear` 1,166 times (583 x 2) both with and without DiT-lock, with `QuantizedTensor.dequantize` 0 times. CLIP: with DiT-lock, 132 quantized Linear layers call `int8_linear` 132 times per encode and dequantize 0 times; without DiT-lock (stock logic) 266 CLIP Linear are `full_precision_mm=True`, `int8_linear` 0 times, dequantize 132 times (FP `F.linear`). Removing DiT-lock changes the output (2-step latent_sum -65217.5859375 -> -65785.09375, latent_norm 955.203 -> 958.662).
+- Owner ruling (2027-01-02): DiT-lock is kept as is. Do not remove it and do not switch CLIP to FP `F.linear`; describe the current SDXL path as UNet and current CLIP running `int8_linear` through DiT-lock.
+- Consequence for this plan: any identity baseline (Gate P4 and future gates) must treat these DiT-lock wrappers as pre-existing process baseline, like the other import-time wrappers listed in SDXL plan Section 9.2, and compare before/after `nunchaku_hswq` only. Statements elsewhere in this document that read "stock ops" / "stock MixedPrecisionOps" for the SDXL path are to be read together with this measured baseline fact.
+
+### 10.4 H-1 / H-2 / H-3 / Phase 4 status re-verified at HEAD `ac6c9c1`
+
+- H-1 (W4A8 LoRA residual): NOT IMPLEMENTED. Qwen `nodes/qwen image convrot w4a8/qwen_w4a8_forward.py` L72-73 (down/up cast to float32 at registration), L141 (`x_f = inp.to(dtype=torch.float32)`), L146 (per-term `F.linear(F.linear(x_f, down), up) * scale` loop), L181 (FP32 add then cast to out.dtype); Flux1 `nodes/flux1 convrot w4a8/flux1_w4a8_forward.py` L64-65, L133, L138, L173. No offset-group concatenated GEMM, no slice add, no out.dtype residual. Gate A not run.
+- H-2(a) (DisTorch2 / DynamicVRAM): still the v3.8.5 partial state. `nodes/hswq_unet_distorch2.py` L174-175 (plain INT8: `hswq_bake` popped, `kwargs["disable_dynamic"] = True`), L214-215 (hybrids: `kwargs["disable_dynamic"] = _hybrid_bake`), L227 (`patcher.clone(disable_dynamic=True)` when `hswq_bake` ON); `_install_pin_memory_fix()` still runs at import time (defined L45, called L110; global `comfy.model_management.pin_memory` replacement). Gate B not closed.
+- H-2(b) (leftover patches): NOT IMPLEMENTED. Qwen `qwen_w4a8_lora_bake.py` L141-142 and Flux1 `w4a8_lora_bake.py` L141-142 still skip any module whose `quant_format != "asym_w4a8_int8"` (`skipped += 1`) and leave those keys in `patches`; family leftover-key counts not measured.
+- H-3 (block fusion via `comfy.ops.linear_input_act`): NOT IMPLEMENTED. `linear_input_act(` appears in `nodes/` and `patches/` only in the docstring of `nodes/hswq_torch_compile.py` L228; L225-256 `_patch_linear_input_act_for_compile()` (called at L464) wraps `comfy.ops.linear_input_act` as opaque to dynamo for MOSS-Image's existing core call - not an H-3 fusion site. No H-3 formula implemented; Gate C not run.
+- Phase 4 (`nunchaku-hswq`): NOT STARTED - no `nunchaku_hswq` package/module exists in the repository.
+- Phase 0 read-only measurements of this plan (W4A8 term/offset counts, full leftover-key classification per family, pre-change 25-seed baselines and timings) remain uncollected and require the Owner's explicit order.
+
+### 10.5 Updated checklist (as of 2027-01-02; supersedes the matching entries of 9.5)
+
+- [x] Phase 1 (SD1.5 ConvRot INT8 isolation) - completed and released (v3.8.3); unchanged.
+- [x] Phase 2 main separation and UNet cleanup - v3.8.4 / `25b2e9d` (Section 9), then SDXL separation plan Sections 9-19: Gates A-E complete/closed, audit fixes `0a01c7b`, shared wrapper removal `3e8c649`, v3.9.0 released and Verified (HEAD `ac6c9c1`).
+- [x] Phase 2 residual items (9.5 entry) - resolved on 2027-01-02 as listed in 10.1; remaining unmeasured items recorded in SDXL plan Sections 18.2 / 19 (non-blocking).
+- [x] This plan's read-only source status review updated (9.3; re-verified 10.4 at `ac6c9c1`). Phase 0 runtime baseline measurements not collected (Owner order required).
+- [ ] Phase 1 (H-1 on Qwen W4A8 and Flux1 W4A8 forward files; Gate A / D / E) - not started (re-verified 10.4).
+- [ ] Phase 2 of this POST plan (H-2(a) / H-2(b); Gate B / D / E) - partially advanced for `hswq_bake=ON` DisTorch placement in v3.8.5; Gate B not closed; H-2(b) not implemented (re-verified 10.4).
+- [ ] Phase 3 (H-3 `linear_input_act` fusion per family; Gate C / D / E) - not started (re-verified 10.4).
+- [ ] Phase 4 (`nunchaku-hswq` package; Gates P0-P4, D, E) - not started (re-verified 10.4).
+- [ ] Final cross-plan report with all measured values and all still-unmeasured items explicitly separated (commit and push only on Owner's explicit instruction).
