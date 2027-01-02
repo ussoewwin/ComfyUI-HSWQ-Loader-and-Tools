@@ -1384,7 +1384,11 @@ def _per_lora_bake_verdict(entry: dict) -> tuple[str, int, int, int]:
     requant = 0
     no_set_weight = 0
     not_baked = 0
+    bakeable_n = 0
     for k in unet_keys:
+        if isinstance(k, str) and k.endswith(".config"):
+            continue
+        bakeable_n += 1
         path = _lora_bake_by_key.get(k)
         if path == "requant":
             requant += 1
@@ -1392,9 +1396,11 @@ def _per_lora_bake_verdict(entry: dict) -> tuple[str, int, int, int]:
             no_set_weight += 1
         else:
             not_baked += 1
+    if bakeable_n == 0:
+        return ("N/A_CONFIG_only", 0, 0, 0)
     if no_set_weight > 0:
         return ("BROKEN_no_set_weight", requant, no_set_weight, not_baked)
-    if requant == 0 and not_baked == unet_n:
+    if requant == 0 and not_baked == bakeable_n:
         return ("WARN_not_baked_yet", requant, no_set_weight, not_baked)
     if requant > 0 and no_set_weight == 0:
         return ("OK_requant", requant, no_set_weight, not_baked)
@@ -1567,7 +1573,7 @@ def _patch_load_lora_key_counts() -> bool:
     if orig_load_lora is None or orig_for_models is None:
         return False
 
-    _KEY_VER = 6
+    _KEY_VER = 7
     if getattr(orig_for_models, "_hswq_lora_key_count_ver", 0) >= _KEY_VER:
         _patch_lora_loader_name_context()
         _patch_loras_folder_path_name()
@@ -1642,6 +1648,11 @@ def _patch_load_lora_key_counts() -> bool:
                 patch_dict[to_load[x]] = ("set", (set_weight,))
                 loaded_keys.add(set_weight_name)
 
+        for key in lora:
+            if key.endswith(".config"):
+                patch_dict[key] = ("config", (lora[key],))
+                loaded_keys.add(key)
+
         not_mapped = [x for x in lora.keys() if x not in loaded_keys]
         _ctx["patch_dict"] = patch_dict
         _ctx["not_mapped"] = not_mapped
@@ -1670,6 +1681,25 @@ def _patch_load_lora_key_counts() -> bool:
         else:
             clip_keys = set()
 
+        try:
+            from comfy.configurable import ConfigurableModule
+        except Exception:
+            ConfigurableModule = None
+
+        def _config_patch_attached(patcher, key):
+            if patcher is None or ConfigurableModule is None:
+                return False
+            if not isinstance(key, str) or not key.endswith(".config"):
+                return False
+            module_name, _, attribute = key.rpartition(".")
+            if attribute != "config":
+                return False
+            try:
+                module = patcher.get_model_object(module_name)
+            except AttributeError:
+                return False
+            return isinstance(module, ConfigurableModule)
+
         applied_unet_keys = []
         applied_clip_keys = []
         mapped_but_not = []
@@ -1678,6 +1708,11 @@ def _patch_load_lora_key_counts() -> bool:
             key = x if isinstance(x, str) else x[0]
             in_u = key in unet_keys
             in_c = key in clip_keys
+            if not in_u and not in_c and isinstance(key, str) and key.endswith(".config"):
+                if _config_patch_attached(new_model, key):
+                    in_u = True
+                elif new_clip is not None and hasattr(new_clip, "patcher") and _config_patch_attached(new_clip.patcher, key):
+                    in_c = True
             if in_u:
                 applied_unet_keys.append(key)
             if in_c:
