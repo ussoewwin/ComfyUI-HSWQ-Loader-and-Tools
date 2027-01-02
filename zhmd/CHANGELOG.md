@@ -7,6 +7,12 @@
   </tr>
 </table>
 
+## Version 3.9.0
+
+- **移除**：**从 `patches/comfy_quant_int8.py` 移除共享 LoRA 与日志包装器（SDXL ConvRot INT8 全局补丁分离完成）** —— 删除 `_patch_checkpoint_loader_simple_int8_scope`、`_patch_model_patcher_lora_logs`、`_patch_lora_loader_name_context`、`_patch_loras_folder_path_name`、`_patch_load_torch_file_lora_name` 与 `_patch_load_lora_key_counts`，并删除 `apply_comfy_quant_int8_patches()` 中对应的调用与标志（432 行删除，0 行新增）。LoRA 加载与 checkpoint 加载重新使用 ComfyUI 原版函数。干净重启 ComfyUI 后的 identity snapshot 实测 `ModelPatcher.patch_weight_to_device`、`comfy.lora.load_lora`、`comfy.sd.load_lora_for_models`、`nodes.LoraLoader.load_lora`、`folder_paths.get_full_path` / `get_full_path_or_raise`、`comfy.sd.load_checkpoint_guess_config` 均为原版函数；Qwen Image W4A8、SDXL ConvRot INT8、Z-Image hybrid ConvRot NVFP4 TC 的快速验证均为与各自基线 `max_diff=0`、IDAT 完全一致。功能性共享 apply 部分（`_patch_ops_decode_and_conv`、`_patch_comfy_kitchen_int8_gemm_fallback`、`_patch_comfy_kitchen_rms_rope_fallback`、`_patch_model_patcher_dynamic_int8_lora_bake`、`_patch_load_models_gpu_int8_nunchaku_handoff`、`_patch_controllora_int8_dequant`、`_patch_lowvram_patch_float_intermediate`、`_patch_convert_old_quants`）按非 SDXL 家族需要保留。
+- **修复**：**`.config` 键 LoRA 不再被计入 INT8 LoRA bake 状态的可烘焙键** —— `patches/comfy_quant_int8.py` 的 `_per_lora_bake_verdict` 在统计可烘焙键时跳过 `*.config` 键，仅含 config 键的 LoRA 返回 `N/A_CONFIG_only` 而不是 `WARN_not_baked_yet`；保存在 `nodes/qwen image convrot w4a8/comfy_quant_w4a8.py` 的重复实现 `load_lora_counted` / `load_lora_for_models_counted` 也对齐了 ComfyUI 核心（`.config` 追加到 `patch_dict` 与 `loaded_keys`、`_config_patch_attached()` 经 `ConfigurableModule` 判定、`_KEY_VER` 6 → 7）。在包装器移除前用含 52 个 `.config` 键的 LoRA 实测：`lora key not loaded` 52 / `applied_keys=0` / `SKIPPED` → `lora key not loaded` 0、`applied_keys=28 (unet=28 clip=0) | skipped_keys=24 | APPLIED`（24 个 skipped 键与核心一致），第 14.1 节中在包装器已 arm 状态下进行的 Gate D 验证（Qwen Image W4A8 加载 arm 共享 apply 后，以 Krea2 ConvRot INT8 + `LoraLoaderModelOnly` 运行）记录为 PASS。
+- 查看 [发布说明 v3.9.0](v3.9.0.md)。
+
 ## Version 3.8.9
 
 - **变更**：将 `pyproject.toml` 中的 ComfyUI Registry 显示名称更新为 `ComfyUI-HSWQ-ConvRot-INT8/Hybrid-ConvRot-W4A8/Hybrid-ConvRot-NVFP4-Loader-and-Tools`（将 W4A8/NVFP4 标记为 Hybrid），并设置原创包图标（`icon.png` / `tool.comfy.Icon`）。
